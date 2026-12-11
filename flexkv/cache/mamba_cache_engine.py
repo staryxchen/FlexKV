@@ -593,24 +593,26 @@ class MambaPlannerMixin:
                 stage["writers"] = set(cpu_writers)
             else:
                 # Linear continuation: keep the Full prefix, skip the snapshot.
+                # A CPU hit still walks cold tiers so a missed SSD/remote prefix
+                # can be backfilled from the blocks already on CPU.
                 slot = None
                 if end == start:
-                    resources.finish()
-                    return self._mamba_empty(token_count, compact_result)
-                stage = self._mamba_reserve(
-                    resources, cpu, sequence, start, end, dp_client_id, pinned,
-                    with_state=False)
-                if stage is None:
-                    resources.finish()
-                    return self._mamba_empty(token_count, compact_result)
-                new_blocks = stage["pending"].physical_blocks
-                blocks = np.concatenate((match.physical_blocks[:start], new_blocks))
-                if len(new_blocks):
-                    cpu_writers.append(self._mamba_full_op(
-                        graph, TransferType.D2H,
-                        req.gpu_block_ids[offset:offset + end - start],
-                        new_blocks, dp_client_id))
-                stage["writers"] = set(cpu_writers)
+                    blocks = match.physical_blocks[:end]
+                else:
+                    stage = self._mamba_reserve(
+                        resources, cpu, sequence, start, end, dp_client_id, pinned,
+                        with_state=False)
+                    if stage is None:
+                        resources.finish()
+                        return self._mamba_empty(token_count, compact_result)
+                    new_blocks = stage["pending"].physical_blocks
+                    blocks = np.concatenate((match.physical_blocks[:start], new_blocks))
+                    if len(new_blocks):
+                        cpu_writers.append(self._mamba_full_op(
+                            graph, TransferType.D2H,
+                            req.gpu_block_ids[offset:offset + end - start],
+                            new_blocks, dp_client_id))
+                    stage["writers"] = set(cpu_writers)
 
             for device, engine in self._mamba_tiers(strategy):
                 if device == DeviceType.CPU:

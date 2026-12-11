@@ -2750,8 +2750,10 @@ class FlexKVConnector:
                     compact_result=os.getenv("FLEXKV_COMPACT_PUT", "1") != "0",
                     **({"mamba_aware": batch.stores[i].get("mamba_slot_mapping") is not None}
                        if self.has_mamba else {}),
-                    **({"mamba_request_finished": bool(batch.stores[i]["mamba_request_finished"])}
-                       if "mamba_request_finished" in batch.stores[i] else {}),
+                    **({} if ("mamba_request_finished" not in batch.stores[i]
+                              or batch.stores[i]["mamba_request_finished"] is None)
+                        else {"mamba_request_finished": bool(
+                            batch.stores[i]["mamba_request_finished"])}),
                 )
                 for i in batch.positions
             ]
