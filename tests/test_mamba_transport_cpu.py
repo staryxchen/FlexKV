@@ -30,6 +30,7 @@ from typing import *
 from unittest.mock import MagicMock, patch
 
 import numpy as np
+import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -230,6 +231,7 @@ class MambaUserConfigTests(unittest.TestCase):
         env = E.copy()
         env["flexkv_logger"] = MagicMock()
         load("flexkv/common/config.py", env, {"UserConfig", "load_user_config_from_file",
+            "_apply_mamba_checkpoint_env_overrides",
             "parse_path_list", "convert_to_block_num", "update_default_config_from_user_config"})
         m, c, groups = model_and_cache()
         rank = types.SimpleNamespace(model_config=m, pp_rank=0, num_layers_per_pp_stage=4)
@@ -293,7 +295,8 @@ class MambaUserConfigTests(unittest.TestCase):
         self.assertEqual(cache.mamba.max_states_per_path, 4)
         env = E.copy()
         load("flexkv/common/config.py", env, {
-            "UserConfig", "load_user_config_from_env", "parse_path_list"})
+            "UserConfig", "load_user_config_from_env",
+            "_apply_mamba_checkpoint_env_overrides", "parse_path_list"})
         with patch.dict(os.environ, {
             "FLEXKV_MAMBA_CHECKPOINT_POLICY": "sparse",
             "FLEXKV_CPU_CACHE_GB": "1",
@@ -311,6 +314,52 @@ class MambaUserConfigTests(unittest.TestCase):
             capped = env["load_user_config_from_env"]()
         self.assertEqual(capped.mamba["checkpoint_policy"], "dense")
         self.assertEqual(capped.mamba["max_states_per_path"], -1)
+
+    def test_checkpoint_env_overrides_yaml(self):
+        env = E.copy()
+        load("flexkv/common/config.py", env, {
+            "UserConfig", "load_user_config_from_file",
+            "_apply_mamba_checkpoint_env_overrides", "parse_path_list"})
+        load_file = env["load_user_config_from_file"]
+
+        def load_yaml(text):
+            with tempfile.NamedTemporaryFile(mode="w", suffix=".yaml") as config_file:
+                config_file.write(text)
+                config_file.flush()
+                return load_file(config_file.name)
+
+        different = (
+            "cpu_cache_gb: 1\n"
+            "mamba:\n"
+            "  num_cpu_slots: 17\n"
+            "  checkpoint_policy: dense\n"
+            "  max_states_per_path: 4\n"
+        )
+        omitted = "cpu_cache_gb: 1\n"
+        with patch.dict(os.environ, {
+            "FLEXKV_MAMBA_CHECKPOINT_POLICY": " SPARSE ",
+            "FLEXKV_MAMBA_MAX_STATES_PER_PATH": "2",
+        }):
+            replaced = load_yaml(different)
+            created = load_yaml(omitted)
+        self.assertEqual(replaced.mamba["checkpoint_policy"], "sparse")
+        self.assertEqual(replaced.mamba["max_states_per_path"], 2)
+        self.assertEqual(replaced.mamba["num_cpu_slots"], 17)
+        self.assertEqual(created.mamba["checkpoint_policy"], "sparse")
+        self.assertEqual(created.mamba["max_states_per_path"], 2)
+        with patch.dict(os.environ, {"FLEXKV_MAMBA_CHECKPOINT_POLICY": "sparse"}):
+            os.environ.pop("FLEXKV_MAMBA_MAX_STATES_PER_PATH", None)
+            policy_only = load_yaml(different)
+        self.assertEqual(policy_only.mamba["checkpoint_policy"], "sparse")
+        self.assertEqual(policy_only.mamba["max_states_per_path"], 4)
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("FLEXKV_MAMBA_CHECKPOINT_POLICY", None)
+            os.environ.pop("FLEXKV_MAMBA_MAX_STATES_PER_PATH", None)
+            kept = load_yaml(different)
+            absent = load_yaml(omitted)
+        self.assertEqual(kept.mamba["checkpoint_policy"], "dense")
+        self.assertEqual(kept.mamba["max_states_per_path"], 4)
+        self.assertIsNone(absent.mamba)
 
     def test_mooncake_log_limits_prefetch_only_rule_to_non_mamba(self):
         env, m, c, groups, _, _ = self.from_json(dict(cpu_cache_gb=1 / 1024,
