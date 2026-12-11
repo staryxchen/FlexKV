@@ -1149,6 +1149,20 @@ class FlexKVConnector:
                         self._retire_prefetch_admission(entry["admission"], entry.get("lookup"))
         return fkv_task_id, hit_length
 
+    def agree_mamba_restore_prefix(self, local_blocks: int) -> int:
+        """Min the committed Mamba prefix across TP and PP.
+
+        ``leader_device_len`` is not an input. Callers still check that
+        equality separately; this reduction must not replace it.
+        """
+        from flexkv.cache.mamba_pipeline import agree_restore_prefix, pipeline_config_from
+
+        pipe = pipeline_config_from(getattr(self, "cache_config", None))
+        if not pipe.lookup_prefetch_split:
+            return int(local_blocks)
+        pipe.validate()
+        return agree_restore_prefix(getattr(self, "_sync_ctx", None), int(local_blocks))
+
     def agree_device_prefix_match(
         self, local_length: int, swa_branch: Optional[int], full_length: int, *, rid: str
     ) -> Tuple[int, Optional[int], int]:
@@ -1478,6 +1492,15 @@ class FlexKVConnector:
             agreed_slot = sync.all_reduce_min(int(entry.mamba_slot_mapping[0]), skip_pp=True)
             if not sync.all_reduce_min(int(agreed_slot == int(entry.mamba_slot_mapping[0])), skip_pp=True):
                 raise RuntimeError("Mamba restore state_slot differs across TP ranks")
+        if self.has_mamba:
+            from flexkv.cache.mamba_pipeline import (
+                check_agreed_restore_blocks, pipeline_config_from,
+            )
+            pipe = pipeline_config_from(getattr(self, "cache_config", None))
+            if pipe.lookup_prefetch_split:
+                planned_blocks = entry.slots // max(int(self.page_size), 1)
+                agreed_blocks = self.agree_mamba_restore_prefix(planned_blocks)
+                check_agreed_restore_blocks(planned_blocks, agreed_blocks)
         result = {"rid": rid, "task_id": fkv_task_id, "slots": entry.slots,
                   "swa_slots": entry.swa_slots, "task_ids": [], "error": None}
         try:

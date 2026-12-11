@@ -23,6 +23,10 @@ from flexkv.common.transfer import (
     CompletionAwareCallback, DeviceType, TransferOp, TransferOpGraph,
     TransferType, add_virtual_op_for_multiple_finished_ops,
 )
+from flexkv.cache.mamba_pipeline import (
+    MambaLookup, MambaPrefetchSession, mamba_layer_indices, pipeline_config_from,
+    resolved_num_layers,
+)
 from flexkv.common.type import PutTokenRange
 
 _MAMBA_CHECKPOINT_POLICIES = ("dense", "sparse")
@@ -308,7 +312,8 @@ class MambaPlannerMixin:
         if transfer and getattr(cfg, "enable_swa_transfer", False):
             raise NotImplementedError("Joint SWA+Mamba transfer is not implemented")
         if (transfer and GLOBAL_CONFIG_FROM_ENV.enable_layerwise_transfer
-                and cfg.enable_remote):
+                and cfg.enable_remote
+                and not getattr(cfg, "enable_mamba_layerwise_h2d_release", False)):
             raise NotImplementedError("Mamba layerwise remote restore is not implemented")
 
     def _require_mamba_transfer(self, strategy, swa_aware=False):
@@ -386,14 +391,88 @@ class MambaPlannerMixin:
             raise
 
     @staticmethod
-    def _mamba_full_op(graph, transfer_type, src, dst, client, hashes=None):
+    def _mamba_full_op(graph, transfer_type, src, dst, client, hashes=None,
+                       layer_id=0, layer_granularity=-1):
         op = TransferOp(
             graph_id=graph.graph_id, transfer_type=transfer_type,
             src_block_ids=np.asarray(src, dtype=np.int64),
             dst_block_ids=np.asarray(dst, dtype=np.int64),
-            dp_client_id=client, mooncake_store_block_hashes=hashes)
+            dp_client_id=client, mooncake_store_block_hashes=hashes,
+            layer_id=layer_id, layer_granularity=layer_granularity)
         graph.add_transfer_op(op)
         return op.op_id
+
+    def _mamba_release_layout(self):
+        layers = mamba_layer_indices(self.cache_config)
+        num_layers = resolved_num_layers(
+            getattr(self, "model_config", None), self.cache_config, layers)
+        return num_layers, layers
+
+    def _tag_mamba_release(self, op, pool, num_layers, layers):
+        op.h2d_release_pool = pool
+        op.release_num_layers = int(num_layers)
+        op.release_layers = tuple(layers) if pool == "state" else tuple(range(num_layers))
+
+    def _stage_mamba_full_reads(self, graph, transfer, src, dst, client, hashes, pipe, device):
+        """One Full read, or one read per layer when SSD can slice it.
+
+        Remote objects stay one read: a layer slice would re-fetch the block.
+        The layerwise merge still expands H2D from ``release_num_layers``.
+        """
+        num_layers, layers = self._mamba_release_layout()
+        split = (
+            pipe.layerwise_h2d_release
+            and device == DeviceType.SSD
+            and num_layers > 1
+            and hashes is None
+        )
+        if not split:
+            op_id = self._mamba_full_op(
+                graph, transfer, src, dst, client, hashes=hashes)
+            if pipe.layerwise_h2d_release and num_layers > 0:
+                self._tag_mamba_release(graph._op_map[op_id], "full", num_layers, layers)
+            return [op_id]
+        op_ids = []
+        for layer in range(num_layers):
+            op_id = self._mamba_full_op(
+                graph, transfer, src, dst, client,
+                layer_id=layer, layer_granularity=1)
+            self._tag_mamba_release(graph._op_map[op_id], "full", num_layers, layers)
+            op_ids.append(op_id)
+        return op_ids
+
+    def lookup_mamba(self, req, strategy=None):
+        """Match a checkpoint without reserving slots or building a transfer.
+
+        This is the LOOKUP half of the split. ``get`` still builds the
+        restore graph; call this when the request is only queued.
+        """
+        if strategy is None:
+            from flexkv.cache.cache_engine import CacheStrategy
+            strategy = CacheStrategy()
+        self._require_mamba_transfer(strategy, False)
+        sequence = self._mamba_sequence(req)
+        cpu_match = self.cpu_cache_engine.match(sequence)
+        cpu_full = int(cpu_match.num_matched_blocks)
+        cpu_mamba = int(cpu_match.mamba_hit_blocks)
+        source = None
+        for device, engine in self._mamba_tiers(strategy):
+            match = engine.match(sequence)
+            end = int(match.mamba_hit_blocks)
+            full = int(match.num_matched_blocks)
+            if end <= req.block_start_idx:
+                continue
+            if end > req.block_end_idx or end > full:
+                raise RuntimeError("Invalid Mamba checkpoint boundary from cache index")
+            if not self._mamba_is_mooncake(device) and getattr(match, "last_mamba_node", None) is None:
+                continue
+            if source is None or end > source[0]:
+                source = (end, full, device)
+        if source is None:
+            return MambaLookup("miss", cpu_full, 0, cpu_full, cpu_mamba)
+        end, full, device = source
+        name = {DeviceType.CPU: "cpu", DeviceType.SSD: "ssd", DeviceType.REMOTE: "remote"}[device]
+        return MambaLookup(name, full, end, cpu_full, cpu_mamba)
 
     @staticmethod
     def _mamba_depend(graph, successors, predecessors):
@@ -402,9 +481,178 @@ class MambaPlannerMixin:
                 if successor is not None and predecessor is not None:
                     graph.add_dependency(successor, predecessor)
 
+    def plan_mamba_host_prefetch(self, req, dp_client_id=0, strategy=None, clock=None):
+        """Reserve a host slot and build L3 reads only. No H2D.
+
+        LOOKUP stays ``lookup_mamba``. This is the prefetch half. Aborting
+        the session returns the reservation; keeping it hands the bytes to
+        ``_get_mamba_from_session``.
+        """
+        import time
+        from flexkv.cache.mamba_pipeline import should_prefetch
+
+        clock = time.monotonic if clock is None else clock
+        pipe = pipeline_config_from(self.cache_config)
+        pipe.validate()
+        lookup = self.lookup_mamba(req, strategy)
+        tokens = max(0, lookup.mamba_blocks - int(req.block_start_idx)) * self.tokens_per_block
+        session = MambaPrefetchSession.start(pipe, lookup, tokens, clock=clock)
+        if not should_prefetch(lookup, self.tokens_per_block, pipe.min_load_tokens):
+            if lookup.cpu_mamba_blocks > 0:
+                session.note_full_prefix(lookup.cpu_full_blocks)
+                session.note_state_ready()
+            return TransferOpGraph.create_empty_graph(), session
+
+        resources = _MambaPlanResources(self)
+        graph = TransferOpGraph()
+        sidecar = SWAOpConstructor(self, pool_id=PoolId.MAMBA)
+        sequence = self._mamba_sequence(req, lookup.mamba_blocks)
+        device = {"ssd": DeviceType.SSD, "remote": DeviceType.REMOTE}[lookup.device]
+        engine = self.cache_engines[device]
+        match = engine.match(sequence)
+        end = lookup.mamba_blocks
+        node = getattr(match, "last_mamba_node", None)
+        mooncake = self._mamba_is_mooncake(device)
+        try:
+            if not mooncake:
+                resources.pin(engine, node, state=True)
+            stage = self._mamba_reserve(
+                resources, self.cpu_cache_engine, sequence, 0, end, dp_client_id)
+            if stage is None:
+                resources.finish()
+                return TransferOpGraph.create_empty_graph(), session
+            blocks, slot = stage["pending"].physical_blocks, stage["slot"]
+            transfer = TransferType.DISK2H if device == DeviceType.SSD else TransferType.REMOTE2H
+            full_ids = self._stage_mamba_full_reads(
+                graph, transfer, match.physical_blocks[:end], blocks, dp_client_id,
+                sequence.block_hashes[:end] if mooncake else None, pipe, device)
+            remote_slot = np.array([0 if mooncake else node.mamba_host_slot], dtype=np.int64)
+            before = set(graph._op_map)
+            state_id = sidecar.build_get_chain(
+                graph, np.array([-1], dtype=np.int64), np.array([slot], dtype=np.int64),
+                ssd_slot_ids=remote_slot if device == DeviceType.SSD else None,
+                remote_slot_ids=remote_slot if device == DeviceType.REMOTE else None,
+                dp_client_id=dp_client_id,
+                mooncake_tail_hashes=list(sequence.block_hashes[end - 1:end]) if mooncake else None)
+            # Drop the H2D the sidecar always appends. Prefetch stops on the host.
+            h2d = graph._op_map.pop(state_id)
+            graph._gpu_transfer_op_id = [
+                op_id for op_id in graph._gpu_transfer_op_id if op_id != state_id]
+            graph._ready_ops.discard(state_id)
+            for pred in list(h2d.predecessors):
+                graph._op_map[pred].successors.discard(state_id)
+            for op_id, op in graph._op_map.items():
+                if not op.predecessors:
+                    graph._ready_ops.add(op_id)
+            state_read = next(op_id for op_id in graph._op_map if op_id not in before)
+            if pipe.layerwise_h2d_release:
+                num_layers, layers = self._mamba_release_layout()
+                if num_layers > 0 and state_read in graph._op_map:
+                    self._tag_mamba_release(graph._op_map[state_read], "state", num_layers, layers)
+            stage["writers"] = set(full_ids) | {state_read}
+
+            def cleanup(free_blocks, free_slot):
+                del free_blocks, free_slot
+                if session.keeps_snapshot():
+                    resources.stages.clear()
+                resources.finish()
+
+            session.bind_reservation(
+                blocks, 0, slot, cleanup, host_full_blocks=blocks)
+        except Exception:
+            resources.finish()
+            raise
+        session._resources = resources
+        return graph, session
+
+    def _get_mamba_from_session(self, req, token_count, dp_client_id, count_only,
+                                strategy, session):
+        """Rebuild a GET from a prefetch commit.
+
+        A kept snapshot is copied from the host buffer with no second L3
+        read. Anything else retreats to the CPU checkpoint and frees the
+        staging buffer, including a partial snapshot.
+        """
+        from dataclasses import replace
+        from flexkv.cache.cache_engine import CacheStrategy
+
+        committed = session.commit()
+        self._mamba_prefetch_applying = True
+        saved = self._mamba_prefetch_session
+        self._mamba_prefetch_session = None
+        try:
+            if session.keeps_snapshot(committed) and session.host_full_blocks:
+                session.release_uncommitted(committed)
+                return self._restore_mamba_from_host(
+                    req, token_count, dp_client_id, count_only, session, committed)
+            session.release_uncommitted(committed)
+            if committed.mamba_blocks <= req.block_start_idx:
+                return self._mamba_empty(token_count, count_only, get=True)
+            count = committed.mamba_blocks - req.block_start_idx
+            if len(req.gpu_block_ids) < count:
+                raise ValueError("Insufficient Full GPU mappings for Mamba restore")
+            narrowed = replace(
+                req,
+                block_end_idx=committed.mamba_blocks,
+                gpu_block_ids=np.asarray(req.gpu_block_ids[:count], dtype=np.int64),
+            )
+            narrowed_strategy = replace(
+                strategy or CacheStrategy(), ignore_ssd=True, ignore_remote=True)
+            return self._get_mamba(
+                narrowed, token_count, dp_client_id, count_only, narrowed_strategy)
+        finally:
+            self._mamba_prefetch_applying = False
+            self._mamba_prefetch_session = saved
+
+    def _restore_mamba_from_host(self, req, token_count, dp_client_id, count_only,
+                                 session, committed):
+        from flexkv.cache.cache_engine import TransferPlanHandle
+
+        end = committed.mamba_blocks
+        count = end - req.block_start_idx
+        if count <= 0 or len(req.gpu_block_ids) < count:
+            session.release_uncommitted(committed)
+            return self._mamba_empty(token_count, count_only, get=True)
+        blocks = np.asarray(session.host_full_blocks, dtype=np.int64)
+        slot = session.reservation_slot
+        graph = TransferOpGraph()
+        sidecar = SWAOpConstructor(self, pool_id=PoolId.MAMBA)
+        full_id = self._mamba_full_op(
+            graph, TransferType.H2D, blocks[req.block_start_idx:end],
+            req.gpu_block_ids[:count], dp_client_id)
+        state_id = sidecar.build_get_chain(
+            graph, np.array([-1], dtype=np.int64),
+            np.array([slot], dtype=np.int64), dp_client_id=dp_client_id)
+        graph, end_id = add_virtual_op_for_multiple_finished_ops(
+            graph, [full_id, state_id], dp_client_id)
+
+        def _release():
+            # Staging bytes were not published into the radix. Return them
+            # after the H2D plan is finished or cancelled.
+            if session.reservation_slot is not None:
+                self.cpu_cache_engine._free_mamba_slot(session.reservation_slot)
+                session.reservation_slot = None
+            if len(session.reservation_blocks):
+                self.cpu_cache_engine.recycle(
+                    np.asarray(session.reservation_blocks, dtype=np.int64))
+                session.reservation_blocks = ()
+            session._released = True
+
+        handle = TransferPlanHandle(_release, _release)
+        mask = self._mamba_mask(
+            token_count, req.block_start_idx * self.tokens_per_block,
+            end * self.tokens_per_block, count_only)
+        return graph, mask, handle, {}, end_id
+
     def _get_mamba(self, req, token_count, dp_client_id, count_only=False,
                     strategy=None):
         from flexkv.cache.cache_engine import TransferPlanHandle
+        pipe = pipeline_config_from(getattr(self, "cache_config", None))
+        session = getattr(self, "_mamba_prefetch_session", None)
+        if (session is not None and pipe.lookup_prefetch_split
+                and not getattr(self, "_mamba_prefetch_applying", False)):
+            return self._get_mamba_from_session(
+                req, token_count, dp_client_id, count_only, strategy, session)
         sequence = self._mamba_sequence(req)
         source = None
         for device, engine in self._mamba_tiers(strategy):
@@ -437,6 +685,8 @@ class MambaPlannerMixin:
             if device == DeviceType.CPU:
                 blocks, slot = match.physical_blocks[:end], node.mamba_host_slot
                 reads = []
+                full_read_ids = []
+                state_read = None
                 state_id = sidecar.build_get_chain(
                     graph, np.array([-1], dtype=np.int64),
                     np.array([slot], dtype=np.int64), dp_client_id=dp_client_id)
@@ -449,9 +699,10 @@ class MambaPlannerMixin:
                 blocks, slot = stage["pending"].physical_blocks, stage["slot"]
                 transfer = (TransferType.DISK2H if device == DeviceType.SSD
                             else TransferType.REMOTE2H)
-                full_read = self._mamba_full_op(
+                pipe = pipeline_config_from(self.cache_config)
+                full_read_ids = self._stage_mamba_full_reads(
                     graph, transfer, match.physical_blocks[:end], blocks, dp_client_id,
-                    hashes=sequence.block_hashes[:end] if mooncake else None)
+                    sequence.block_hashes[:end] if mooncake else None, pipe, device)
                 remote_slot = np.array([0 if mooncake else node.mamba_host_slot], dtype=np.int64)
                 before = set(graph._op_map)
                 state_id = sidecar.build_get_chain(
@@ -463,14 +714,28 @@ class MambaPlannerMixin:
                     mooncake_tail_hashes=list(sequence.block_hashes[end - 1:end]) if mooncake else None)
                 state_read = next(i for i in graph._op_map
                                   if i not in before and i != state_id)
-                reads = [full_read, state_read]
+                if pipe.layerwise_h2d_release:
+                    num_layers, layers = self._mamba_release_layout()
+                    if num_layers > 0:
+                        self._tag_mamba_release(
+                            graph._op_map[state_read], "state", num_layers, layers)
+                reads = [*full_read_ids, state_read]
                 stage["writers"] = set(reads)
             full_id = self._mamba_full_op(
                 graph, TransferType.H2D, blocks[req.block_start_idx:end],
                 req.gpu_block_ids[:count], dp_client_id)
-            # Neither GPU lane may be considered complete before both staging
-            # reads have succeeded. A partial remote result fails the task.
-            self._mamba_depend(graph, [full_id, state_id], reads)
+            pipe = pipeline_config_from(self.cache_config)
+            if pipe.active:
+                pipe.validate()
+            # Historical GET: neither GPU lane starts before both staging reads.
+            # The pipeline knobs let each lane start from its own producer.
+            # A partial snapshot is still not a checkpoint; the state lane is
+            # one atomic read.
+            if not reads or not pipe.active:
+                self._mamba_depend(graph, [full_id, state_id], reads)
+            else:
+                self._mamba_depend(graph, [full_id], full_read_ids)
+                self._mamba_depend(graph, [state_id], [state_read])
             graph, end_id = add_virtual_op_for_multiple_finished_ops(
                 graph, [full_id, state_id], dp_client_id)
             callbacks = resources.callbacks(graph)

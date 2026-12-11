@@ -956,6 +956,17 @@ class CacheConfig:
     mamba: Optional[MambaPoolConfig] = None
     enable_mamba_transfer: bool = False
     cpu_mamba_cache_ratio: float = 0.1
+    # Optimization #2. Defaults preserve the blocking full-snapshot GET.
+    # Env vars of the same names override a yaml value only when set;
+    # see apply_mamba_pipeline_env_overrides.
+    enable_mamba_lookup_prefetch_split: bool = False
+    mamba_prefetch_policy: str = "wait_complete"
+    mamba_prefetch_timeout_base_s: float = 1.0
+    mamba_prefetch_timeout_per_ki_token_s: float = 0.25
+    mamba_prefetch_timeout_max_s: float = 30.0
+    mamba_prefetch_timeout_budget_s: Optional[float] = None
+    mamba_prefetch_min_load_tokens: int = 256
+    enable_mamba_layerwise_h2d_release: bool = False
 
     enable_chunked_prefetch: bool = False
     prefetch_options: Optional[Dict[str, Any]] = None
@@ -1223,6 +1234,15 @@ class UserConfig:
     swa: Optional[Dict[str, int]] = None
     mamba: Optional[Dict[str, Any]] = None
     cpu_mamba_cache_ratio: float = 0.1
+    # Optimization #2. Env overrides yaml only when the variable is set.
+    enable_mamba_lookup_prefetch_split: bool = False
+    mamba_prefetch_policy: str = "wait_complete"
+    mamba_prefetch_timeout_base_s: float = 1.0
+    mamba_prefetch_timeout_per_ki_token_s: float = 0.25
+    mamba_prefetch_timeout_max_s: float = 30.0
+    mamba_prefetch_timeout_budget_s: Optional[float] = None
+    mamba_prefetch_min_load_tokens: int = 256
+    enable_mamba_layerwise_h2d_release: bool = False
 
     enable_chunked_prefetch: bool = False
     prefetch_options: Optional[Dict[str, Any]] = None
@@ -1322,6 +1342,8 @@ def load_user_config_from_file(config_file: str) -> UserConfig:
     for key, value in extra_config.items():
         setattr(user_config, f"override_{key}", value)
 
+    from flexkv.cache.mamba_pipeline import apply_mamba_pipeline_env_overrides
+    apply_mamba_pipeline_env_overrides(user_config)
     return _apply_mamba_checkpoint_env_overrides(user_config)
 
 def load_user_config_from_env() -> UserConfig:
@@ -1337,7 +1359,7 @@ def load_user_config_from_env() -> UserConfig:
     mamba_cfg = None
     if mamba_slots_env is not None:
         mamba_cfg = {'num_cpu_slots': int(mamba_slots_env)}
-    return _apply_mamba_checkpoint_env_overrides(UserConfig(
+    user = UserConfig(
         mamba=mamba_cfg,
         cpu_mamba_cache_ratio=float(os.getenv('FLEXKV_CPU_MAMBA_CACHE_RATIO', '0.1')),
         swa=swa,
@@ -1369,7 +1391,10 @@ def load_user_config_from_env() -> UserConfig:
             if swa_multi_group_env is None
             else int(swa_multi_group_env)
         ),
-    ))
+    )
+    from flexkv.cache.mamba_pipeline import apply_mamba_pipeline_env_overrides
+    apply_mamba_pipeline_env_overrides(user)
+    return _apply_mamba_checkpoint_env_overrides(user)
 
 def convert_to_block_num(size_in_GB: float, block_size_in_bytes: int) -> int:
     return int(size_in_GB * 1024 * 1024 * 1024 / block_size_in_bytes)
@@ -1447,7 +1472,11 @@ def configure_mamba_pool(
     if (model_config.num_kv_heads == 1 and model_config.tp_size > 1
             and GLOBAL_CONFIG_FROM_ENV.kv_shared_across_ranks_mode == "all_write"):
         raise ValueError("Mamba + MLA TP all_write is unsupported; use sharded or rank0_only")
-    if GLOBAL_CONFIG_FROM_ENV.enable_layerwise_transfer and cache_config.enable_remote:
+    # Direct layerwise REMOTE2H stays rejected. The prefetch split stages on
+    # the host first, then releases per-layer H2D, so remote+layerwise is
+    # allowed only behind that knob.
+    if (GLOBAL_CONFIG_FROM_ENV.enable_layerwise_transfer and cache_config.enable_remote
+            and not getattr(cache_config, "enable_mamba_layerwise_h2d_release", False)):
         raise ValueError("Mamba layerwise remote restore is not supported; use CPU/SSD staging")
     if GLOBAL_CONFIG_FROM_ENV.enable_radixshmem:
         raise ValueError("Mamba radixshmem storage is not supported")
@@ -1643,7 +1672,17 @@ def recompute_cache_block_counts(
 def update_default_config_from_user_config(rank_info: RankInfo,
                                            cache_config: CacheConfig,
                                            user_config: UserConfig) -> None:
+    from flexkv.cache.mamba_pipeline import apply_mamba_pipeline_env_overrides
+    apply_mamba_pipeline_env_overrides(user_config)
     cache_config.cpu_mamba_cache_ratio = user_config.cpu_mamba_cache_ratio
+    cache_config.enable_mamba_lookup_prefetch_split = user_config.enable_mamba_lookup_prefetch_split
+    cache_config.mamba_prefetch_policy = user_config.mamba_prefetch_policy
+    cache_config.mamba_prefetch_timeout_base_s = user_config.mamba_prefetch_timeout_base_s
+    cache_config.mamba_prefetch_timeout_per_ki_token_s = user_config.mamba_prefetch_timeout_per_ki_token_s
+    cache_config.mamba_prefetch_timeout_max_s = user_config.mamba_prefetch_timeout_max_s
+    cache_config.mamba_prefetch_timeout_budget_s = user_config.mamba_prefetch_timeout_budget_s
+    cache_config.mamba_prefetch_min_load_tokens = user_config.mamba_prefetch_min_load_tokens
+    cache_config.enable_mamba_layerwise_h2d_release = user_config.enable_mamba_layerwise_h2d_release
     if user_config.mamba is not None:
         cache_config.mamba = MambaPoolConfig(**user_config.mamba)
     if user_config.swa_multi_group == 0:

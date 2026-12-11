@@ -2283,6 +2283,202 @@ class KVTaskEngine(KVTaskManager):
         nvtx.end_range(nvtx_range)
         return task_ids
 
+    def _pp_release_op_callback(self, parent, key, original):
+        from flexkv.cache.mamba_pipeline import staging_op_failed
+        from flexkv.common.transfer import CompletionAwareCallback, invoke_op_callback
+
+        engine = self
+
+        def _cb(completed_op=None):
+            if original is not None:
+                invoke_op_callback(original, completed_op)
+            ready_failed = parent._pp_release_gate.complete_key(
+                key, failed=staging_op_failed(completed_op))
+            engine._account_pp_release(parent, *ready_failed)
+
+        return CompletionAwareCallback(_cb)
+
+    def _complete_pp_release_keys(self, parent) -> None:
+        gate = getattr(parent, "_pp_release_gate", None)
+        if gate is None:
+            return
+        for key in list(getattr(parent, "_pp_release_keys", ())):
+            if key in gate.failed:
+                continue
+            ready, failed = gate.complete_key(key, failed=False)
+            self._account_pp_release(parent, ready, failed)
+
+    def _fail_pp_release_keys(self, parent) -> None:
+        gate = getattr(parent, "_pp_release_gate", None)
+        if gate is None:
+            return
+        for key in list(getattr(parent, "_pp_release_keys", ())):
+            ready, failed = gate.complete_key(key, failed=True)
+            self._account_pp_release(parent, ready, failed)
+
+    def _arm_pp_layer_release(self, parent, child_task, pp_rank, stage_graph,
+                              layerwise, counter_id) -> None:
+        from flexkv.cache.mamba_pipeline import (
+            build_pp_release_waves, mamba_layer_indices, resolved_num_layers,
+            staging_release_key,
+        )
+        from flexkv.common.pool import PoolId
+        from flexkv.common.transfer import TransferType
+
+        import numpy as np
+
+        h2d_ops = [
+            op for op in stage_graph._op_map.values()
+            if op.transfer_type == TransferType.H2D
+        ]
+        full_ops = [op for op in h2d_ops if op.pool_id == PoolId.FULL_KV]
+        mamba_ops = [op for op in h2d_ops if op.pool_id == PoolId.MAMBA]
+        empty = np.empty(0, dtype=np.int64)
+
+        def _cat(ops, attr):
+            if not ops:
+                return empty
+            return np.concatenate([getattr(op, attr) for op in ops])
+
+        staging_keys = [
+            staging_release_key(op)
+            for op in parent.graph._op_map.values()
+            if op.transfer_type in (TransferType.REMOTE2H, TransferType.DISK2H)
+        ]
+        mamba_layers = mamba_layer_indices(self.cache_config)
+        num_layers = resolved_num_layers(self.model_config, self.cache_config, mamba_layers)
+        dp_client_id = next((op.dp_client_id for op in h2d_ops), 0)
+        waves = build_pp_release_waves(
+            full_src=_cat(full_ops, "src_block_ids"),
+            full_dst=_cat(full_ops, "dst_block_ids"),
+            mamba_src=_cat(mamba_ops, "src_block_ids"),
+            mamba_dst=_cat(mamba_ops, "dst_block_ids"),
+            staging_keys=staging_keys,
+            num_layers=num_layers,
+            mamba_layers=mamba_layers,
+            layerwise=bool(layerwise),
+            counter_id=int(counter_id),
+            pp_rank=int(pp_rank),
+            dp_client_id=int(dp_client_id),
+        )
+        info = {
+            "task": child_task,
+            "pending": set(),
+            "inflight": set(),
+            "failed": False,
+            "layerwise": bool(layerwise),
+            "finished": False,
+        }
+        parent._pp_release_children[int(pp_rank)] = info
+        for wave in waves:
+            wave.wave_id = self._next_pp_internal_task_id()
+            info["pending"].add(wave.wave_id)
+            ready, failed = parent._pp_release_gate.add(wave)
+            self._account_pp_release(parent, ready, failed)
+        self._maybe_finish_release_child(parent, int(pp_rank))
+
+    def _next_pp_internal_task_id(self) -> int:
+        nxt = getattr(self, "_pp_internal_task_id_counter", 1 << 29)
+        while nxt in self.tasks:
+            nxt += 1
+        self._pp_internal_task_id_counter = nxt + 1
+        return nxt
+
+    def _account_pp_release(self, parent, ready, failed_waves) -> None:
+        for wave in failed_waves:
+            info = parent._pp_release_children.get(wave.pp_rank)
+            if info is None:
+                continue
+            info["pending"].discard(wave.wave_id)
+            info["failed"] = True
+            self._maybe_finish_release_child(parent, wave.pp_rank)
+        if not ready:
+            return
+        graphs = []
+        for wave in ready:
+            info = parent._pp_release_children.get(wave.pp_rank)
+            if info is None:
+                continue
+            info["pending"].discard(wave.wave_id)
+            info["inflight"].add(wave.wave_id)
+            self._register_release_wave_task(parent, wave)
+            graphs.append(wave.graph)
+        if not graphs:
+            return
+        try:
+            for transfer_handle in self.transfer_handles:
+                transfer_handle.submit_batch(graphs)
+        except Exception as exc:
+            flexkv_logger.error(
+                f"[FlexKV-PP-Load] layer release submit failed: {exc}", exc_info=True)
+            for wave in ready:
+                info = parent._pp_release_children.get(wave.pp_rank)
+                if info is None:
+                    continue
+                info["failed"] = True
+                info["inflight"].discard(wave.wave_id)
+                if info["layerwise"]:
+                    info["task"].cancel_requested = True
+                    info["task"].transfer_failed = True
+                    continue
+                self._maybe_finish_release_child(parent, wave.pp_rank)
+            raise
+
+    def _register_release_wave_task(self, parent, wave) -> None:
+        from flexkv.cache.cache_engine import TransferPlanHandle
+
+        engine = self
+
+        def _done() -> None:
+            info = parent._pp_release_children.get(wave.pp_rank)
+            if info is None:
+                return
+            task = engine.tasks.get(wave.wave_id)
+            info["inflight"].discard(wave.wave_id)
+            if task is not None and (task.transfer_failed or task.cancel_requested):
+                info["failed"] = True
+            engine._maybe_finish_release_child(parent, wave.pp_rank)
+
+        def _abort() -> None:
+            info = parent._pp_release_children.get(wave.pp_rank)
+            if info is None:
+                return
+            info["inflight"].discard(wave.wave_id)
+            info["failed"] = True
+            engine._maybe_finish_release_child(parent, wave.pp_rank)
+
+        task = KVTask(
+            task_id=wave.wave_id,
+            task_type=TaskType.GET,
+            task_end_op_id=next(iter(wave.graph._op_map)),
+            task_end_op_finished=False,
+            status=TaskStatus.RUNNING,
+            token_ids=parent.token_ids,
+            slot_mapping=parent.slot_mapping,
+            token_mask=parent.token_mask,
+            graph=wave.graph,
+            return_mask=parent.return_mask,
+            callback=TransferPlanHandle(_done, _abort),
+            op_callback_dict={},
+        )
+        task._pp_layerwise = bool(
+            parent._pp_release_children[wave.pp_rank]["layerwise"])
+        self.tasks[wave.wave_id] = task
+        self.graph_to_task[wave.graph.graph_id] = wave.wave_id
+
+    def _maybe_finish_release_child(self, parent, pp_rank) -> None:
+        info = parent._pp_release_children.get(int(pp_rank))
+        if info is None or info["finished"]:
+            return
+        if info["pending"] or info["inflight"]:
+            return
+        info["finished"] = True
+        child = info["task"]
+        if info["failed"]:
+            child.transfer_failed = True
+        if child.task_id in self.tasks:
+            self._mark_completed(child.task_id)
+
     @on_runtime
     def launch_pp_stage_load(
         self,
@@ -2322,8 +2518,14 @@ class KVTaskEngine(KVTaskManager):
                 raise ValueError("Layerwise PP restore requires a single node")
             if counter_id < 0:
                 raise ValueError("Layerwise counter_id must be non-negative")
-            if any(op.transfer_type == TransferType.REMOTE2H
-                   for op in parent.graph._op_map.values()):
+            # Direct REMOTE2H inside a layerwise op is still rejected. The
+            # release path stages that read on the shared host, then submits
+            # per-layer H2D once those bytes arrive.
+            remote_staged = any(
+                op.transfer_type == TransferType.REMOTE2H
+                for op in parent.graph._op_map.values())
+            if remote_staged and not bool(getattr(
+                    self.cache_config, "enable_mamba_layerwise_h2d_release", False)):
                 raise ValueError("Mamba layerwise remote restore is not supported")
 
         # Validate and bind this stage before starting staging DMA or claiming
@@ -2364,7 +2566,13 @@ class KVTaskEngine(KVTaskManager):
                     or np.any(mamba_slots < 0)):
                 raise ValueError(f"Invalid Mamba slot mapping for pp_rank={pp_rank}")
         stage_graph.set_gpu_blocks(graph_ids, mamba_gpu_slots=mamba_slots)
-        if layerwise_transfer:
+        release_h2d = bool(getattr(
+            self.cache_config, "enable_mamba_layerwise_h2d_release", False))
+        parent_staging = [
+            op for op in parent.graph._op_map.values()
+            if op.transfer_type in (TransferType.REMOTE2H, TransferType.DISK2H)
+        ]
+        if layerwise_transfer and not (release_h2d and parent_staging):
             if stage_graph.num_ops:
                 stage_graph, last_op_id, _ = merge_to_batch_graph(
                     parent_task_id, [stage_graph], [last_op_id], {},
@@ -2433,6 +2641,11 @@ class KVTaskEngine(KVTaskManager):
             op for op in parent.graph._op_map.values()
             if op.transfer_type in (TransferType.REMOTE2H, TransferType.DISK2H)
         ]
+        if release_h2d and staging_ops and getattr(parent, "_pp_release_gate", None) is None:
+            from flexkv.cache.mamba_pipeline import LayerReleaseGate
+            parent._pp_release_gate = LayerReleaseGate()
+            parent._pp_release_keys = set()
+            parent._pp_release_children = {}
         if staging_ops and getattr(parent, "_pp_staging_state", None) is None:
             parent._pp_staging_state = "running"
             parent._pp_waiting_stage_loads = []
@@ -2456,9 +2669,21 @@ class KVTaskEngine(KVTaskManager):
                         if orig_op.mooncake_store_swa_block_hashes is not None else None
                     ),
                 )
+                cloned_staging.layer_id = orig_op.layer_id
+                cloned_staging.layer_granularity = orig_op.layer_granularity
+                cloned_staging.h2d_release_pool = getattr(orig_op, "h2d_release_pool", None)
+                cloned_staging.release_num_layers = int(getattr(orig_op, "release_num_layers", 0) or 0)
+                cloned_staging.release_layers = tuple(getattr(orig_op, "release_layers", ()) or ())
                 staging_graph.add_transfer_op(cloned_staging)
-                if orig_op.op_id in parent.op_callback_dict:
-                    staging_op_callbacks[cloned_staging.op_id] = parent.op_callback_dict[orig_op.op_id]
+                original_cb = parent.op_callback_dict.get(orig_op.op_id)
+                if release_h2d:
+                    from flexkv.cache.mamba_pipeline import staging_release_key
+                    key = staging_release_key(cloned_staging)
+                    parent._pp_release_keys.add(key)
+                    staging_op_callbacks[cloned_staging.op_id] = self._pp_release_op_callback(
+                        parent, key, original_cb)
+                elif original_cb is not None:
+                    staging_op_callbacks[cloned_staging.op_id] = original_cb
                 last_staging_op_id = cloned_staging.op_id
 
             staging_task_id = _next_pp_internal_task_id()
@@ -2479,6 +2704,7 @@ class KVTaskEngine(KVTaskManager):
                     pending_child.status = TaskStatus.FAILED
                     pending_child.transfer_failed = True
                     pending_done()
+                self._fail_pp_release_keys(parent)
                 _maybe_finalize_parent()
 
             def _on_staging_done() -> None:
@@ -2491,6 +2717,10 @@ class KVTaskEngine(KVTaskManager):
                     return
                 parent._pp_staging_state = "done"
                 staging_task.request_returned = True
+                if getattr(parent, "_pp_release_gate", None) is not None:
+                    self._complete_pp_release_keys(parent)
+                    _maybe_finalize_parent()
+                    return
                 waiting = list(getattr(parent, "_pp_waiting_stage_loads", []))
                 parent._pp_waiting_stage_loads = []
                 graphs_to_submit = [g for _, g, _ in waiting]
@@ -2614,6 +2844,11 @@ class KVTaskEngine(KVTaskManager):
             f"full_slots[:4]={np.asarray(slot_mapping)[:4].tolist()} "
             f"staging_state={getattr(parent, '_pp_staging_state', 'none')}"
         )
+        if release_h2d and staging_ops:
+            self._arm_pp_layer_release(
+                parent, child_task, pp_rank, stage_graph,
+                layerwise_transfer, counter_id)
+            return child_task_id
         if stage_graph.num_ops == 0:
             child_task.status = TaskStatus.COMPLETED
             _on_stage_done()
