@@ -121,6 +121,31 @@ class MambaL3PlannerTests(unittest.TestCase):
                 self.assertEqual(node.mamba_lock_ref, 0)
                 queue.extend(node.children.values())
 
+    def test_sparse_unfinished_cpu_hit_backfills_cold_full_without_snapshot(self):
+        value = planner(policy="sparse", cap=1)
+        value.use_mooncake_store_backend = False
+        for device, name in ((D.SSD, "ssd"), (D.REMOTE, "remote")):
+            setattr(value.cache_config, "enable_" + name, True)
+            engine = ENV["CacheEngine"](
+                device, 32, TPB, 0,
+                mamba_config=types.SimpleNamespace(
+                    enabled=True, num_cpu_slots=4,
+                    checkpoint_policy="sparse", max_states_per_path=1))
+            setattr(value, name + "_cache_engine", engine)
+            value.cache_engines[device] = engine
+        seed(value.cpu_cache_engine, range(8), checkpoint=False)
+        plan = put(value, range(8), request_finished=False)
+        self.assertEqual(select(plan, pool=P.MAMBA), [])
+        self.assertEqual(len(select(plan, T.H2DISK)), 1)
+        self.assertEqual(len(select(plan, T.H2REMOTE)), 1)
+        execute(plan)
+        for name in ("ssd", "remote"):
+            match = getattr(value, name + "_cache_engine").match(seq(range(8)))
+            self.assertEqual(match.num_matched_blocks, 4)
+            self.assertEqual(match.mamba_hit_blocks, 0)
+        self.assertEqual(value.cpu_cache_engine.mamba_pool.num_used, 0)
+        self.assert_balanced(value)
+
     def test_default_sidecar_constructor_retains_swa_gating_and_wire_format(self):
         value = types.SimpleNamespace(
             cache_config=types.SimpleNamespace(enable_swa_transfer=True),

@@ -142,6 +142,11 @@ CRadixNode *CRadixNode::split(int prefix_length) {
   // pre-split node, which never carried a window, so it defaults to no SWA
   // (swa_host_slot=-1, swa_tombstone=true).
   assert(new_node->get_swa_host_slot() == -1 && new_node->get_swa_tombstone());
+  // Sparse/capped Full KV with no checkpoint (tombstone cleared, slot unset)
+  // must keep that anchor on the new prefix, which now owns part of the Full KV.
+  if (!get_mamba_tombstone() && get_mamba_host_slot() < 0) {
+    new_node->set_mamba_tombstone(false);
+  }
   return new_node;
 }
 
@@ -212,6 +217,9 @@ void CRadixNode::merge_child() {
       // root cannot carry Mamba; free the slot rather than leak it.
       index->buffer_freed_mamba_slot(child_mamba_slot);
     }
+  } else if (!child->get_mamba_tombstone() && !index->is_root(this)) {
+    // Child anchored Full KV without a checkpoint. Keep that anchor.
+    set_mamba_tombstone(false);
   }
 
   child->clear_parent();
@@ -450,7 +458,8 @@ CRadixNode *CRadixTreeIndex::cascade_delete_tombstone_leaves(
     add_leaf(parent);
   }
   while (parent != nullptr && !is_root(parent) && parent->is_leaf() &&
-         !parent->has_swa() && !parent->has_mamba() && !parent->in_use()) {
+         !parent->has_swa() && !parent->has_mamba() &&
+         parent->get_mamba_tombstone() && !parent->in_use()) {
     CRadixNode *grandparent = parent->get_parent();
     parent = detach_leaf_collect(parent, out_blocks, out_hashes);
     parent = grandparent;

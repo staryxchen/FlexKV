@@ -980,6 +980,8 @@ PYBIND11_MODULE(c_ext, m) {
       .def("evict_mamba", &flexkv::CRadixTreeIndex::evict_mamba,
            py::arg("evicted_full_blocks"), py::arg("num_mamba_evicted"),
            py::call_guard<py::gil_scoped_release>())
+      .def("prune_mamba_path", &flexkv::CRadixTreeIndex::prune_mamba_path,
+           py::arg("node"), py::arg("cap"))
       .def("drain_freed_swa_slots",
            &flexkv::CRadixTreeIndex::drain_freed_swa_slots)
       // ===== SWA node-mount: store-side mount + SWA-only eviction =====

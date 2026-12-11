@@ -424,6 +424,7 @@ class KVManager:
                   namespace: Optional[List[str]] = None,
                   compact_result: bool = False,
                   mamba_aware: bool = False,
+                  mamba_request_finished: Optional[bool] = None,
                   ) -> Tuple[int, np.ndarray]:
         if isinstance(token_ids, torch.Tensor):
             token_ids = token_ids.numpy()
@@ -433,6 +434,8 @@ class KVManager:
         lookup = {"compact_result": True} if compact_result else {}
         if mamba_aware:
             lookup["mamba_aware"] = True
+        if mamba_request_finished is not None:
+            lookup["mamba_request_finished"] = bool(mamba_request_finished)
         if os.getenv("FLEXKV_PREHASH_PUT", "1") != "0" and type(page) is int and page > 0:
             from flexkv.common.block import prepare_put_requests
             request = prepare_put_requests([dict(token_ids=token_ids, namespace=namespace)], page)[0]

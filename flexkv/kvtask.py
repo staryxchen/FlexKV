@@ -620,6 +620,7 @@ class KVTaskManager:
                         compact_result: bool = False,
                         prepared_sequence=None,
                         mamba_aware: bool = False,
+                        mamba_request_finished: Optional[bool] = None,
                         ) -> None:
         if task_id in self.tasks:
             raise ValueError(f"Task ID {task_id} already exists")
@@ -632,7 +633,10 @@ class KVTaskManager:
             namespace=namespace,
             compact_result=compact_result,
             unbound_gpu_slots=is_fake_slot_mapping and compact_result,
-            **({"mamba_aware": True} if mamba_aware else {}),            **({"prepared_sequence": prepared_sequence} if prepared_sequence is not None else {}))
+            **({"mamba_aware": True} if mamba_aware else {}),
+            **({"prepared_sequence": prepared_sequence} if prepared_sequence is not None else {}),
+            **({"mamba_request_finished": mamba_request_finished}
+               if mamba_request_finished is not None else {}))
         self.tasks[task_id] = KVTask(
             task_id=task_id,
             task_type=TaskType.PUT,
@@ -2001,11 +2005,14 @@ class KVTaskEngine(KVTaskManager):
                   task_id: int = -1,
                   namespace: Optional[List[str]] = None,
                   compact_result: bool = False,
-                  prepared_prefix=None, mamba_aware: bool = False) -> Tuple[int, np.ndarray]:
+                  prepared_prefix=None, mamba_aware: bool = False,
+                  mamba_request_finished: Optional[bool] = None) -> Tuple[int, np.ndarray]:
         return self.put_match_batch([dict(
             token_ids=token_ids, token_mask=token_mask, task_id=task_id,
             namespace=namespace, compact_result=compact_result, prepared_prefix=prepared_prefix,
             **({"mamba_aware": True} if mamba_aware else {}),
+            **({"mamba_request_finished": mamba_request_finished}
+               if mamba_request_finished is not None else {}),
         )], dp_client_id=dp_client_id)[0][:2]
 
     @on_runtime
@@ -2039,6 +2046,8 @@ class KVTaskEngine(KVTaskManager):
                     compact_result=compact,
                     **({"mamba_aware": True} if request.get("mamba_aware", False) else {}),
                     **({"prepared_prefix": request["prepared_prefix"]} if request.get("prepared_prefix") is not None else {}),
+                    **({"mamba_request_finished": request["mamba_request_finished"]}
+                       if "mamba_request_finished" in request else {}),
                 )
                 graph = self.tasks[result[0]].graph
                 results.append((*result, graph is not None and graph.num_ops > 0))
@@ -2071,7 +2080,8 @@ class KVTaskEngine(KVTaskManager):
                         task_id: int = -1,
                         namespace: Optional[List[str]] = None,
                         compact_result: bool = False,
-                        prepared_prefix=None, mamba_aware: bool = False) -> Tuple[int, np.ndarray]:
+                        prepared_prefix=None, mamba_aware: bool = False,
+                        mamba_request_finished: Optional[bool] = None) -> Tuple[int, np.ndarray]:
         prepared_sequence = None
         if prepared_prefix is not None:
             prepared_sequence = prepared_prefix.match(token_ids, self.cache_config.tokens_per_block, namespace)
@@ -2091,7 +2101,9 @@ class KVTaskEngine(KVTaskManager):
                              namespace=namespace,
                              compact_result=compact_result,
                              **({"mamba_aware": True} if mamba_aware else {}),
-                             **({"prepared_sequence": prepared_sequence} if prepared_sequence is not None else {}))
+                             **({"prepared_sequence": prepared_sequence} if prepared_sequence is not None else {}),
+                             **({"mamba_request_finished": mamba_request_finished}
+                                if mamba_request_finished is not None else {}))
         self._process_empty_graph(task_id)
         nvtx.pop_range()
         return task_id, self.tasks[task_id].return_mask

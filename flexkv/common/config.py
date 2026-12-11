@@ -789,6 +789,10 @@ class MambaPoolConfig:
     pp_stage_group_counts: Optional[Tuple[int, ...]] = None
     num_ssd_slots: int = 0  # Zero derives the CPU state share of the SSD budget.
     num_remote_slots: int = 0  # PCFS only; Mooncake capacity is cluster-managed.
+    # dense: snapshot every PUT boundary. sparse: branch points and request ends.
+    checkpoint_policy: str = "dense"
+    # None selects 1 under sparse and unlimited under dense. -1 is unlimited.
+    max_states_per_path: Optional[int] = None
     # Preserve auto (zero) requests and the block_num REMOTE byte budget across
     # registration/recompute; resolved capacities must not become new inputs.
     _requested_slots: Optional[Tuple[int, int, int]] = field(default=None, init=False, repr=False)
@@ -802,6 +806,19 @@ class MambaPoolConfig:
             raise ValueError("Mamba checkpoints must be rank_sharded")
         if not 0 < self.evict_ratio <= 1:
             raise ValueError("mamba.evict_ratio must be in (0, 1]")
+        if not isinstance(self.checkpoint_policy, str):
+            raise ValueError("mamba.checkpoint_policy must be 'dense' or 'sparse'")
+        self.checkpoint_policy = self.checkpoint_policy.strip().lower()
+        if self.checkpoint_policy not in ("dense", "sparse"):
+            raise ValueError(
+                "mamba.checkpoint_policy must be 'dense' or 'sparse', "
+                f"got {self.checkpoint_policy!r}")
+        if self.max_states_per_path is not None and (
+                type(self.max_states_per_path) is not int
+                or self.max_states_per_path == 0
+                or self.max_states_per_path < -1):
+            raise ValueError(
+                "mamba.max_states_per_path must be -1 or a positive integer")
 
     @property
     def has_pp_stage_layout(self) -> bool:
@@ -1263,6 +1280,25 @@ def parse_path_list(path_str: str) -> List[str]:
     paths = [p.strip() for p in path_str.split(';') if p.strip()]
     return paths
 
+def _apply_mamba_checkpoint_env_overrides(user_config: UserConfig) -> UserConfig:
+    """Let explicit Mamba checkpoint env vars replace a file or env config.
+
+    ``FLEXKV_CONFIG_PATH`` loads the file and skips the rest of the environment.
+    These two variables still win when they are set, including over a yaml
+    ``mamba`` section. An unset variable leaves the file value alone.
+    """
+    policy = os.getenv('FLEXKV_MAMBA_CHECKPOINT_POLICY')
+    cap = os.getenv('FLEXKV_MAMBA_MAX_STATES_PER_PATH')
+    if policy is None and cap is None:
+        return user_config
+    mamba = {} if user_config.mamba is None else dict(user_config.mamba)
+    if policy is not None:
+        mamba['checkpoint_policy'] = policy.strip().lower()
+    if cap is not None:
+        mamba['max_states_per_path'] = int(cap)
+    user_config.mamba = mamba
+    return user_config
+
 def load_user_config_from_file(config_file: str) -> UserConfig:
     # read json config file or yaml config file
     if config_file.endswith('.json'):
@@ -1286,7 +1322,7 @@ def load_user_config_from_file(config_file: str) -> UserConfig:
     for key, value in extra_config.items():
         setattr(user_config, f"override_{key}", value)
 
-    return user_config
+    return _apply_mamba_checkpoint_env_overrides(user_config)
 
 def load_user_config_from_env() -> UserConfig:
     swa_multi_group_env = os.getenv('FLEXKV_SWA_MULTI_GROUP')
@@ -1298,8 +1334,11 @@ def load_user_config_from_env() -> UserConfig:
             raise ValueError(f"FLEXKV_SWA_NUM_CPU_SLOTS must be positive, got {num_cpu_slots}")
         swa = {'num_cpu_slots': num_cpu_slots}
     mamba_slots_env = os.getenv('FLEXKV_MAMBA_NUM_CPU_SLOTS')
-    return UserConfig(
-        mamba=({'num_cpu_slots': int(mamba_slots_env)} if mamba_slots_env is not None else None),
+    mamba_cfg = None
+    if mamba_slots_env is not None:
+        mamba_cfg = {'num_cpu_slots': int(mamba_slots_env)}
+    return _apply_mamba_checkpoint_env_overrides(UserConfig(
+        mamba=mamba_cfg,
         cpu_mamba_cache_ratio=float(os.getenv('FLEXKV_CPU_MAMBA_CACHE_RATIO', '0.1')),
         swa=swa,
         enable_chunked_prefetch=bool(int(os.getenv('FLEXKV_ENABLE_CHUNKED_PREFETCH', 0))),
@@ -1330,7 +1369,7 @@ def load_user_config_from_env() -> UserConfig:
             if swa_multi_group_env is None
             else int(swa_multi_group_env)
         ),
-    )
+    ))
 
 def convert_to_block_num(size_in_GB: float, block_size_in_bytes: int) -> int:
     return int(size_in_GB * 1024 * 1024 * 1024 / block_size_in_bytes)

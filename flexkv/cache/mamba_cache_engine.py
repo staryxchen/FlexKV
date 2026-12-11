@@ -3,6 +3,11 @@
 
 Each radix tier owns its own checkpoint slots. A checkpoint belongs to one
 exact Full prefix; it is never rounded, clamped, or aliased to an SWA slot.
+
+``checkpoint_policy='dense'`` publishes a snapshot at every PUT boundary.
+``'sparse'`` publishes only at radix branch points and request ends, and drops
+unpinned linear-continuation snapshots once a path exceeds
+``max_states_per_path``.
 """
 from functools import partial
 
@@ -19,6 +24,61 @@ from flexkv.common.transfer import (
     TransferType, add_virtual_op_for_multiple_finished_ops,
 )
 from flexkv.common.type import PutTokenRange
+
+_MAMBA_CHECKPOINT_POLICIES = ("dense", "sparse")
+
+
+def mamba_checkpoint_settings(config):
+    """Return ``(policy, cap)`` for a cache config.
+
+    ``cap < 0`` means unlimited. Sparse mode with an unset cap keeps one
+    checkpoint per path, plus any fork or pinned snapshot the soft cap skips.
+    """
+    cfg = getattr(config, "mamba", None)
+    policy = str(getattr(cfg, "checkpoint_policy", "dense") or "dense").strip().lower()
+    if policy not in _MAMBA_CHECKPOINT_POLICIES:
+        raise ValueError(
+            f"mamba.checkpoint_policy must be 'dense' or 'sparse', got {policy!r}")
+    raw_cap = getattr(cfg, "max_states_per_path", None)
+    if raw_cap is None:
+        cap = 1 if policy == "sparse" else -1
+    else:
+        if type(raw_cap) is not int or raw_cap == 0 or raw_cap < -1:
+            raise ValueError(
+                "mamba.max_states_per_path must be -1 or a positive integer")
+        cap = raw_cap
+    return policy, cap
+
+
+def should_publish_mamba_checkpoint(
+        policy, request_finished, *, end_blocks, full_hit_blocks,
+        mamba_hit_blocks, boundary_children, split_boundary):
+    """Whether this PUT should D2H a new checkpoint at ``end_blocks``.
+
+    Dense mode publishes every missing boundary. Sparse mode publishes a
+    request end, an existing radix fork (two or more children), or the split
+    boundary this PUT lands on exactly. A leaf or a one-child node is a linear
+    continuation and stays unpublished until the request ends.
+    """
+    if policy != "sparse":
+        return True
+    if request_finished is None or request_finished:
+        return True
+    if (end_blocks != full_hit_blocks or end_blocks <= mamba_hit_blocks
+            or end_blocks <= 0):
+        return False
+    if split_boundary:
+        return True
+    return boundary_children is not None and boundary_children > 1
+
+
+def _node_is_root(node):
+    if node is None:
+        return True
+    is_root = getattr(node, "is_root", None)
+    if callable(is_root):
+        return bool(is_root())
+    return getattr(node, "parent", None) is None
 
 
 class MambaSlotPool:
@@ -190,10 +250,17 @@ class _MambaPlanResources:
             node = engine.split_node_at_match(current)
         if node is None:
             return
-        if not node.has_mamba():
+        # A full-only stage (sparse continuation) has no snapshot to mount.
+        # Clearing the default tombstone anchors the Full prefix so a later
+        # leaf eviction does not cascade-delete it.
+        if stage["slot"] is None:
+            node.mamba_tombstone = False
+        elif not node.has_mamba():
             engine.index.set_mamba(node, stage["slot"])
             stage["mounted"] = True
         self.pin(engine, node, state=stage["mounted"])
+        if stage["mounted"]:
+            planner._prune_mamba_path(engine, node)
 
     def callbacks(self, graph):
         return {op.op_id: CompletionAwareCallback(partial(self.on_writer, op))
@@ -211,7 +278,7 @@ class _MambaPlanResources:
                     engine = stage["engine"]
                     if not stage["handled"]:
                         engine.recycle(stage["pending"].physical_blocks)
-                    if not stage["mounted"]:
+                    if stage["slot"] is not None and not stage["mounted"]:
                         engine._free_mamba_slot(stage["slot"])
                 self.release.flush(self.planner._publish_pending_swa_slot)
             finally:
@@ -292,10 +359,12 @@ class MambaPlannerMixin:
                 self._mamba_mask(token_count, 0, 0, compact), lambda: None, {}, -1)
 
     def _mamba_reserve(self, resources, engine, sequence, start, end, client,
-                       protected=None):
-        slot = engine._alloc_mamba_slot(protected)
-        if slot < 0:
-            return None
+                       protected=None, with_state=True):
+        slot = None
+        if with_state:
+            slot = engine._alloc_mamba_slot(protected)
+            if slot < 0:
+                return None
         blocks = np.empty(0, dtype=np.int64)
         try:
             if end > start:
@@ -306,12 +375,14 @@ class MambaPlannerMixin:
                           else engine.take(**kwargs))
                 if len(blocks) != end - start:
                     engine.recycle(blocks)
-                    engine._free_mamba_slot(slot)
+                    if slot is not None:
+                        engine._free_mamba_slot(slot)
                     return None
             return resources.stage(engine, sequence, start, end, blocks, slot)
         except Exception:
             engine.recycle(blocks)
-            engine._free_mamba_slot(slot)
+            if slot is not None:
+                engine._free_mamba_slot(slot)
             raise
 
     @staticmethod
@@ -412,8 +483,69 @@ class MambaPlannerMixin:
                                 end * self.tokens_per_block, count_only)
         return graph, mask, handle, callbacks, end_id
 
+    def _mamba_publish_decision(self, end, match, request_finished):
+        policy, _cap = mamba_checkpoint_settings(self.cache_config)
+        full_hit = int(match.num_matched_blocks)
+        mamba_hit = int(getattr(match, "mamba_hit_blocks", 0) or 0)
+        boundary = self._matched_boundary_node(match, end)
+        last = getattr(match, "last_node", None)
+        matched_len = int(getattr(match, "last_node_matched_length", 0) or 0)
+        node_size = int(last.size()) if last is not None else 0
+        split_boundary = (
+            boundary is None and last is not None and not _node_is_root(last)
+            and end == full_hit and 0 < matched_len < node_size)
+        children = None if boundary is None else int(boundary.num_children())
+        return should_publish_mamba_checkpoint(
+            policy, request_finished, end_blocks=end, full_hit_blocks=full_hit,
+            mamba_hit_blocks=mamba_hit, boundary_children=children,
+            split_boundary=split_boundary)
+
+    def _prune_mamba_path(self, engine, node):
+        _policy, cap = mamba_checkpoint_settings(self.cache_config)
+        if cap < 1 or node is None:
+            return 0
+        prune = getattr(engine.index, "prune_mamba_path", None)
+        if not callable(prune):
+            raise NotImplementedError(
+                "Rebuild the native index for Mamba per-path checkpoint caps")
+        freed = int(prune(node, cap))
+        engine._drain_unmounted_mamba_slots()
+        return freed
+
+    def _put_mamba_tier_full(self, graph, resources, device, engine, sequence, end,
+                             blocks, dp_client_id, cpu_writers, l3_writers):
+        """Write missing Full blocks on a cold tier and skip the state snapshot."""
+        target = engine.match(sequence)
+        target_start = int(target.num_matched_blocks)
+        if target_start >= end:
+            return
+        mooncake = self._mamba_is_mooncake(device)
+        tier_stage = None
+        if mooncake:
+            target_blocks = np.arange(target_start, end, dtype=np.int64)
+        else:
+            protected = target.last_node if target_start > 0 else None
+            resources.pin(engine, protected)
+            tier_stage = self._mamba_reserve(
+                resources, engine, sequence, target_start, end,
+                dp_client_id, protected, with_state=False)
+            if tier_stage is None:
+                return
+            target_blocks = tier_stage["pending"].physical_blocks
+        if len(target_blocks) == 0:
+            return
+        transfer = (TransferType.H2DISK if device == DeviceType.SSD
+                    else TransferType.H2REMOTE)
+        writer = self._mamba_full_op(
+            graph, transfer, blocks[target_start:end], target_blocks, dp_client_id,
+            hashes=sequence.block_hashes[target_start:end] if mooncake else None)
+        self._mamba_depend(graph, [writer], cpu_writers)
+        if tier_stage is not None:
+            tier_stage["writers"] = set(list(cpu_writers) + [writer])
+        l3_writers.append(writer)
+
     def _put_mamba(self, req, token_count, dp_client_id, compact_result=False,
-                    strategy=None):
+                    strategy=None, request_finished=None):
         from flexkv.cache.cache_engine import TransferPlanHandle
         sequence, end = self._mamba_sequence(req), req.block_end_idx
         if end == 0:
@@ -429,6 +561,8 @@ class MambaPlannerMixin:
             raise ValueError("Insufficient Full GPU mappings for Mamba store")
         boundary = self._matched_boundary_node(match, end)
         cached_state = boundary is not None and boundary.has_mamba()
+        publish_state = cached_state or self._mamba_publish_decision(
+            end, match, request_finished)
         resources = _MambaPlanResources(self)
         graph = TransferOpGraph()
         sidecar = SWAOpConstructor(self, pool_id=PoolId.MAMBA)
@@ -438,7 +572,8 @@ class MambaPlannerMixin:
             resources.pin(cpu, pinned, state=cached_state)
             if cached_state:
                 blocks, slot = match.physical_blocks[:end], boundary.mamba_host_slot
-            else:
+                self._prune_mamba_path(cpu, boundary)
+            elif publish_state:
                 stage = self._mamba_reserve(
                     resources, cpu, sequence, start, end, dp_client_id, pinned)
                 if stage is None:
@@ -456,9 +591,36 @@ class MambaPlannerMixin:
                     np.array([slot], dtype=np.int64), dp_client_id=dp_client_id)
                 cpu_writers.append(state_id)
                 stage["writers"] = set(cpu_writers)
+            else:
+                # Linear continuation: keep the Full prefix, skip the snapshot.
+                # A CPU hit still walks cold tiers so a missed SSD/remote prefix
+                # can be backfilled from the blocks already on CPU.
+                slot = None
+                if end == start:
+                    blocks = match.physical_blocks[:end]
+                else:
+                    stage = self._mamba_reserve(
+                        resources, cpu, sequence, start, end, dp_client_id, pinned,
+                        with_state=False)
+                    if stage is None:
+                        resources.finish()
+                        return self._mamba_empty(token_count, compact_result)
+                    new_blocks = stage["pending"].physical_blocks
+                    blocks = np.concatenate((match.physical_blocks[:start], new_blocks))
+                    if len(new_blocks):
+                        cpu_writers.append(self._mamba_full_op(
+                            graph, TransferType.D2H,
+                            req.gpu_block_ids[offset:offset + end - start],
+                            new_blocks, dp_client_id))
+                    stage["writers"] = set(cpu_writers)
 
             for device, engine in self._mamba_tiers(strategy):
                 if device == DeviceType.CPU:
+                    continue
+                if slot is None:
+                    self._put_mamba_tier_full(
+                        graph, resources, device, engine, sequence, end, blocks,
+                        dp_client_id, cpu_writers, l3_writers)
                     continue
                 target = engine.match(sequence)
                 target_start = int(target.num_matched_blocks)

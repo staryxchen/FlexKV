@@ -2310,7 +2310,8 @@ class GlobalCacheEngine(MambaPlannerMixin):
             namespace: Optional[List[str]] = None,
             compact_result: bool = False,
             unbound_gpu_slots: bool = False,
-            prepared_sequence=None, mamba_aware: bool = False) \
+            prepared_sequence=None, mamba_aware: bool = False,
+            mamba_request_finished: Optional[bool] = None) \
                 -> Tuple[TransferOpGraph, np.ndarray, Callable, Dict, int]:
         req = self._prepare_request(token_ids, token_mask, slot_mapping, namespace,
                                     prepared_sequence, unbound_gpu_slots=unbound_gpu_slots)
@@ -2333,7 +2334,8 @@ class GlobalCacheEngine(MambaPlannerMixin):
                     or selected_count != checkpoint_end):
                 raise ValueError("Mamba PUT requires a contiguous block-aligned prefix")
             return self._put_mamba(req, len(token_ids), dp_client_id, compact_result,
-                                   strategy=temp_cache_strategy)
+                                   strategy=temp_cache_strategy,
+                                   request_finished=mamba_request_finished)
 
         assert not temp_cache_strategy.ignore_gpu
         if not self.cache_config.enable_remote or temp_cache_strategy.ignore_remote:
