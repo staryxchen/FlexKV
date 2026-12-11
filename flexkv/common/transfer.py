@@ -1189,9 +1189,20 @@ def merge_to_batch_graph(batch_id: int,
         if any(op.pool_id not in (PoolId.FULL_KV, PoolId.MAMBA) for op in all_ops):
             raise ValueError("SWA + Mamba transfer is not supported")
         if layerwise_transfer:
-            if directions & {TransferType.REMOTE2H, TransferType.H2REMOTE}:
+            remote_ops = [
+                op for op in all_ops
+                if op.transfer_type in (TransferType.REMOTE2H, TransferType.H2REMOTE)
+            ]
+            # Tagged remote reads are host staging, then per-layer H2D. An
+            # untagged REMOTE2H is still a direct remote restore and rejected.
+            remote_is_staged = bool(remote_ops) and all(
+                getattr(op, "h2d_release_pool", None) for op in remote_ops)
+            if remote_ops and not remote_is_staged:
                 raise ValueError("Mamba layerwise remote GET is not supported")
-            if not directions <= {TransferType.H2D, TransferType.DISK2H}:
+            allowed = {TransferType.H2D, TransferType.DISK2H}
+            if remote_is_staged:
+                allowed.add(TransferType.REMOTE2H)
+            if not directions <= allowed:
                 raise ValueError("Mamba layerwise batches require local GET ops")
             if any(op.pp_gpu_block_ids is not None and op.target_pp_rank is None
                    for op in all_ops):

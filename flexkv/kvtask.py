@@ -607,6 +607,15 @@ class KVTaskManager:
             op_callback_dict=op_callback_dict)
 
         self.graph_to_task[graph.graph_id] = task_id
+        session = getattr(graph, "mamba_prefetch_session", None)
+        if session is not None:
+            # LOOKUP has returned. Start the host reads now and hold the GET
+            # open until launch rebuilds an H2D for the committed prefix.
+            self.tasks[task_id].mamba_prefetch_hold = True
+            session.mark_submitted(graph._op_map.keys())
+            if getattr(self, "transfer_handles", None):
+                for transfer_handle in self.transfer_handles:
+                    transfer_handle.submit_batch([graph])
         self._log_task_created(self.tasks[task_id])
 
     def create_put_task(self,
@@ -836,6 +845,10 @@ class KVTaskManager:
                         exc_info=True,
                     )
             if completed_op.is_graph_completed():
+                # Host prefetch finishing must not complete the GET. Launch
+                # still has to rebuild the H2D for the committed prefix.
+                if getattr(task, "mamba_prefetch_hold", False):
+                    continue
                 # _mark_completed runs deferred commit first, then (for
                 # prefetch) finalizes return_mask from the Full REMOTE2H
                 # success bitmap — report "how much remote this task pulled".
@@ -1118,6 +1131,8 @@ class KVTaskManager:
         task = self.tasks[task_id]
         if task.status != TaskStatus.UNREADY:
             return
+        if getattr(task, "mamba_prefetch_hold", False):
+            self._settle_mamba_prefetch(task, slot_mapping)
         graph_ids = self.cache_engine.slot_mapping_to_block_ids(slot_mapping,
                                                                 self.cache_config.tokens_per_block)
         pp_graph_ids = None
@@ -1166,6 +1181,46 @@ class KVTaskManager:
         task.mamba_slot_mapping = mamba_sm
         task.slot_mapping = slot_mapping
         task.status = TaskStatus.READY
+
+    def _settle_mamba_prefetch(self, task, slot_mapping) -> None:
+        """Turn a held host prefetch into the H2D restore for the committed prefix."""
+        from flexkv.cache.cache_engine import RequestWindow
+        from flexkv.cache.mamba_pipeline import clamp_commit_to_agreed
+        from flexkv.common.block import SequenceMeta
+
+        session = getattr(getattr(task, "graph", None), "mamba_prefetch_session", None)
+        if session is None:
+            task.mamba_prefetch_hold = False
+            return
+        session.poll(event="demand")
+        committed = session.commit()
+        agreed = getattr(task, "mamba_agreed_blocks", None)
+        if agreed is not None:
+            committed = clamp_commit_to_agreed(session.lookup, committed, agreed)
+            session.progress.staged_full_blocks = committed.full_blocks
+            if committed.mamba_blocks < session.lookup.mamba_blocks:
+                session.progress.state_ready = False
+        tpb = int(self.cache_config.tokens_per_block)
+        gpu = self.cache_engine.slot_mapping_to_block_ids(np.asarray(slot_mapping), tpb)
+        tokens = np.asarray(task.token_ids)
+        blocks = max(int(committed.mamba_blocks), 0)
+        req = RequestWindow(0, max(blocks, 0), gpu, SequenceMeta(tokens, tpb, None))
+        self.cache_engine._mamba_prefetch_session = session
+        try:
+            graph, _mask, handle, callbacks, end_id = self.cache_engine._get_mamba_from_session(
+                req, len(tokens), 0, False, None, session)
+        finally:
+            self.cache_engine._mamba_prefetch_session = None
+        old = task.graph
+        if old is not None:
+            self.graph_to_task.pop(getattr(old, "graph_id", None), None)
+        task.graph = graph
+        task.task_end_op_id = end_id
+        task.callback = handle
+        task.op_callback_dict = callbacks or {}
+        task.mamba_prefetch_hold = False
+        if graph is not None and getattr(graph, "num_ops", 0):
+            self.graph_to_task[graph.graph_id] = task.task_id
 
     def _gen_task_id(self) -> int:
         with self.task_id_lock:
@@ -2283,17 +2338,18 @@ class KVTaskEngine(KVTaskManager):
         nvtx.end_range(nvtx_range)
         return task_ids
 
-    def _pp_release_op_callback(self, parent, key, original):
+    def _pp_release_op_callback(self, parent, key, original, *, expects_bitmap=False):
         from flexkv.cache.mamba_pipeline import staging_op_failed
         from flexkv.common.transfer import CompletionAwareCallback, invoke_op_callback
 
         engine = self
 
-        def _cb(completed_op=None):
+        def _cb(completed_op=None, expects_bitmap=expects_bitmap):
             if original is not None:
                 invoke_op_callback(original, completed_op)
             ready_failed = parent._pp_release_gate.complete_key(
-                key, failed=staging_op_failed(completed_op))
+                key, failed=staging_op_failed(
+                    completed_op, expects_bitmap=expects_bitmap))
             engine._account_pp_release(parent, *ready_failed)
 
         return CompletionAwareCallback(_cb)
@@ -2319,8 +2375,7 @@ class KVTaskEngine(KVTaskManager):
     def _arm_pp_layer_release(self, parent, child_task, pp_rank, stage_graph,
                               layerwise, counter_id) -> None:
         from flexkv.cache.mamba_pipeline import (
-            build_pp_release_waves, mamba_layer_indices, resolved_num_layers,
-            staging_release_key,
+            build_pp_release_waves, stage_release_layout, staging_release_key,
         )
         from flexkv.common.pool import PoolId
         from flexkv.common.transfer import TransferType
@@ -2345,8 +2400,8 @@ class KVTaskEngine(KVTaskManager):
             for op in parent.graph._op_map.values()
             if op.transfer_type in (TransferType.REMOTE2H, TransferType.DISK2H)
         ]
-        mamba_layers = mamba_layer_indices(self.cache_config)
-        num_layers = resolved_num_layers(self.model_config, self.cache_config, mamba_layers)
+        mamba_layers, num_layers = stage_release_layout(
+            self.cache_config, self.model_config, int(pp_rank))
         dp_client_id = next((op.dp_client_id for op in h2d_ops), 0)
         waves = build_pp_release_waves(
             full_src=_cat(full_ops, "src_block_ids"),
@@ -2416,11 +2471,14 @@ class KVTaskEngine(KVTaskManager):
                 if info is None:
                     continue
                 info["failed"] = True
-                info["inflight"].discard(wave.wave_id)
                 if info["layerwise"]:
+                    # A failed submit ACK does not prove the copy was never
+                    # issued. Keep the wave in the drain barrier until its own
+                    # completion or abort callback.
                     info["task"].cancel_requested = True
                     info["task"].transfer_failed = True
                     continue
+                info["inflight"].discard(wave.wave_id)
                 self._maybe_finish_release_child(parent, wave.pp_rank)
             raise
 
@@ -2680,8 +2738,11 @@ class KVTaskEngine(KVTaskManager):
                     from flexkv.cache.mamba_pipeline import staging_release_key
                     key = staging_release_key(cloned_staging)
                     parent._pp_release_keys.add(key)
+                    expects_bitmap = (
+                        cloned_staging.mooncake_store_block_hashes is not None
+                        or cloned_staging.mooncake_store_swa_block_hashes is not None)
                     staging_op_callbacks[cloned_staging.op_id] = self._pp_release_op_callback(
-                        parent, key, original_cb)
+                        parent, key, original_cb, expects_bitmap=expects_bitmap)
                 elif original_cb is not None:
                     staging_op_callbacks[cloned_staging.op_id] = original_cb
                 last_staging_op_id = cloned_staging.op_id

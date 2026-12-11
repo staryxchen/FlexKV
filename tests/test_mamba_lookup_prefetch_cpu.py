@@ -230,6 +230,26 @@ class PurePrefetchTests(unittest.TestCase):
         session.release_uncommitted(committed)
         self.assertEqual(len(freed), 1)
 
+    def test_submitted_reads_delay_reclaim_and_cancel_drops_a_ready_snapshot(self):
+        clock = _Clock()
+        lookup = self._lookup(cpu_full_blocks=0, cpu_mamba_blocks=0, mamba_blocks=4, full_blocks=4)
+        cfg = ENV["MambaPipelineConfig"](
+            lookup_prefetch_split=True, prefetch_policy="wait_complete")
+        session = ENV["MambaPrefetchSession"].start(cfg, lookup, 32, clock=clock)
+        freed = []
+        session.bind_reservation(
+            [1, 2], 0, 9, lambda b, s: freed.append((tuple(b), s)), [1, 2])
+        session.mark_submitted([11])
+        session.note_full_prefix(4)
+        session.note_state_ready()
+        held = session.abort("request_abort")
+        self.assertEqual(held.mamba_blocks, 4)
+        self.assertEqual(freed, [])
+        self.assertEqual(session.reservation_slot, 9)
+        session.note_read_finished(11)
+        self.assertEqual(freed, [((1, 2), 9)])
+        self.assertIsNone(session.reservation_slot)
+
     def test_best_effort_keeps_a_ready_snapshot(self):
         clock = _Clock()
         lookup = self._lookup(cpu_full_blocks=0, cpu_mamba_blocks=0)
@@ -276,11 +296,27 @@ class PurePrefetchTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             ENV["check_agreed_restore_blocks"](8, 3)
         ENV["check_agreed_restore_blocks"](3, 3)
+        agreed = ENV["clamp_commit_to_agreed"](
+            self._lookup(), ENV["CommittedPrefix"](8, 8), 4)
+        self.assertEqual((agreed.full_blocks, agreed.mamba_blocks), (4, 4))
+        self.assertEqual(
+            ENV["staging_op_failed"](None, expects_bitmap=True), True)
+        self.assertEqual(ENV["staging_op_failed"](None, expects_bitmap=False), False)
+        layers, count = ENV["stage_release_layout"](
+            types.SimpleNamespace(mamba=types.SimpleNamespace(
+                has_pp_stage_layout=True,
+                pp_stage_layer_groups=lambda rank: [
+                    types.SimpleNamespace(layer_indices=[rank])])),
+            types.SimpleNamespace(pp_stage_num_layers=(3, 5)),
+            1)
+        self.assertEqual(layers, (1,))
+        self.assertEqual(count, 5)
         connector = Path(__file__).resolve().parents[1] / "flexkv/integration/sglang/connector.py"
         text = connector.read_text()
         self.assertIn("def agree_mamba_restore_prefix", text)
         self.assertIn("agree_restore_prefix", text)
-        self.assertIn("check_agreed_restore_blocks", text)
+        self.assertIn("mamba_agreed_blocks", text)
+        self.assertNotIn("check_agreed_restore_blocks", text)
 
 
 class PlannerTests(unittest.TestCase):
@@ -368,14 +404,40 @@ class PlannerTests(unittest.TestCase):
         plan[2]()
         self.assertEqual(value.cpu_cache_engine.mamba_pool.num_used, 0)
 
-    def test_ssd_release_splits_reads_and_layerwise_h2d(self):
+    def test_lookup_count_only_starts_host_prefetch_without_h2d(self):
+        value = tier_planner(ssd=False, remote=True, mooncake=True)
+        value.cache_config.enable_mamba_lookup_prefetch_split = True
+        value.cache_config.mamba_prefetch_min_load_tokens = 0
+        seed(value.remote_cache_engine, range(8))
+        tokens = np.asarray(list(range(8)), dtype=np.int64)
+        mask = np.ones(len(tokens), dtype=np.bool_)
+        plan = value.get(1, tokens, mask, np.arange(8, dtype=np.int64), 0,
+                         mamba_aware=True, count_only=True)
+        graph = plan[0]
+        self.assertIsNotNone(getattr(graph, "mamba_prefetch_session", None))
+        self.assertFalse(any(op.transfer_type == T.H2D for op in graph._op_map.values()))
+        self.assertTrue(any(op.transfer_type == T.REMOTE2H for op in graph._op_map.values()))
+        graph.mamba_prefetch_session.abort("request_abort")
+
+    def test_ssd_release_splits_only_when_the_layout_can_slice(self):
         value = tier_planner(ssd=True, remote=False)
         value.cache_config.enable_mamba_layerwise_h2d_release = True
-        value.model_config = types.SimpleNamespace(num_layers=4)
+        value.cache_config.layer_granularity = 1
+        value.model_config = types.SimpleNamespace(num_layers=4, layer_groups=None)
         value.cache_config.mamba.layer_groups = [
             types.SimpleNamespace(layer_indices=[1, 3])]
         seed(value.ssd_cache_engine, range(8))
-        plan = get(value, range(8))
+        flag = ENV["GLOBAL_CONFIG_FROM_ENV"]
+        previous = flag.enable_layerwise_transfer
+        flag.enable_layerwise_transfer = False
+        try:
+            opaque = get(value, range(8))
+            self.assertEqual(len(select(opaque, T.DISK2H, P.FULL_KV)), 1)
+            opaque[2]()
+            flag.enable_layerwise_transfer = True
+            plan = get(value, range(8))
+        finally:
+            flag.enable_layerwise_transfer = previous
         disk = select(plan, T.DISK2H, P.FULL_KV)
         self.assertEqual(sorted(op.layer_id for op in disk), [0, 1, 2, 3])
         self.assertTrue(all(op.layer_granularity == 1 and op.h2d_release_pool == "full" for op in disk))

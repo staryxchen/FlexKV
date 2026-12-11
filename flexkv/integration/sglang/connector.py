@@ -1493,14 +1493,28 @@ class FlexKVConnector:
             if not sync.all_reduce_min(int(agreed_slot == int(entry.mamba_slot_mapping[0])), skip_pp=True):
                 raise RuntimeError("Mamba restore state_slot differs across TP ranks")
         if self.has_mamba:
-            from flexkv.cache.mamba_pipeline import (
-                check_agreed_restore_blocks, pipeline_config_from,
-            )
+            from flexkv.cache.mamba_pipeline import pipeline_config_from
             pipe = pipeline_config_from(getattr(self, "cache_config", None))
             if pipe.lookup_prefetch_split:
-                planned_blocks = entry.slots // max(int(self.page_size), 1)
-                agreed_blocks = self.agree_mamba_restore_prefix(planned_blocks)
-                check_agreed_restore_blocks(planned_blocks, agreed_blocks)
+                page = max(int(self.page_size), 1)
+                planned_blocks = entry.slots // page
+                local_blocks = planned_blocks
+                session = None
+                engine = getattr(getattr(self, "kv_manager", None), "kv_task_engine", None)
+                task = None if engine is None else engine.tasks.get(fkv_task_id)
+                if task is not None and getattr(task, "graph", None) is not None:
+                    session = getattr(task.graph, "mamba_prefetch_session", None)
+                if session is not None:
+                    session.poll(event="demand")
+                    local_blocks = int(session.commit().mamba_blocks)
+                agreed_blocks = self.agree_mamba_restore_prefix(local_blocks)
+                if task is not None:
+                    task.mamba_agreed_blocks = int(agreed_blocks)
+                usable = min(entry.slots, int(agreed_blocks) * page)
+                entry.slots = usable
+                mapping = getattr(entry, "slot_mapping", None)
+                if mapping is not None and len(mapping) > usable:
+                    entry.slot_mapping = mapping[:usable]
         result = {"rid": rid, "task_id": fkv_task_id, "slots": entry.slots,
                   "swa_slots": entry.swa_slots, "task_ids": [], "error": None}
         try:

@@ -413,6 +413,41 @@ class MambaPlannerMixin:
         op.release_num_layers = int(num_layers)
         op.release_layers = tuple(layers) if pool == "state" else tuple(range(num_layers))
 
+    def _mamba_ssd_read_spans(self):
+        """Same gate as ``CacheEngine._disk2h_layer_spans``.
+
+        Opaque and multi-group CPU/SSD layouts ignore a layer span and would
+        reread the whole block once per layer. Those stay one read.
+        """
+        if not getattr(GLOBAL_CONFIG_FROM_ENV, "enable_layerwise_transfer", False):
+            return [(0, -1)]
+        model = getattr(self, "model_config", None)
+        groups = getattr(model, "layer_groups", None)
+        num_layers = int(getattr(model, "num_layers", 0) or 0)
+        if groups:
+            identity = (
+                len(groups) == 1
+                and int(getattr(groups[0], "compress_ratio", 1) or 1) == 1
+                and list(getattr(groups[0], "layer_indices", []) or []) == list(range(num_layers))
+            )
+            if not identity:
+                return [(0, -1)]
+        gran = int(getattr(self.cache_config, "layer_granularity", -1) or -1)
+        if gran <= 0:
+            try:
+                gran = int(getattr(GLOBAL_CONFIG_FROM_ENV, "layer_granularity", -1) or -1)
+            except (TypeError, ValueError):
+                gran = -1
+        if gran <= 0 or num_layers <= 0:
+            return [(0, -1)]
+        spans = []
+        start = 0
+        while start < num_layers:
+            count = min(gran, num_layers - start)
+            spans.append((start, count))
+            start += count
+        return spans
+
     def _stage_mamba_full_reads(self, graph, transfer, src, dst, client, hashes, pipe, device):
         """One Full read, or one read per layer when SSD can slice it.
 
@@ -420,11 +455,12 @@ class MambaPlannerMixin:
         The layerwise merge still expands H2D from ``release_num_layers``.
         """
         num_layers, layers = self._mamba_release_layout()
+        spans = self._mamba_ssd_read_spans() if device == DeviceType.SSD else [(0, -1)]
         split = (
             pipe.layerwise_h2d_release
             and device == DeviceType.SSD
-            and num_layers > 1
             and hashes is None
+            and any(gran > 0 for _start, gran in spans)
         )
         if not split:
             op_id = self._mamba_full_op(
@@ -433,10 +469,10 @@ class MambaPlannerMixin:
                 self._tag_mamba_release(graph._op_map[op_id], "full", num_layers, layers)
             return [op_id]
         op_ids = []
-        for layer in range(num_layers):
+        for start, gran in spans:
             op_id = self._mamba_full_op(
                 graph, transfer, src, dst, client,
-                layer_id=layer, layer_granularity=1)
+                layer_id=start, layer_granularity=gran)
             self._tag_mamba_release(graph._op_map[op_id], "full", num_layers, layers)
             op_ids.append(op_id)
         return op_ids
@@ -553,12 +589,45 @@ class MambaPlannerMixin:
 
             def cleanup(free_blocks, free_slot):
                 del free_blocks, free_slot
-                if session.keeps_snapshot():
+                # Request cancellation drops every buffer. A kept snapshot
+                # stays allocated for the following restore.
+                if session.keeps_snapshot() and not session.drop_all:
                     resources.stages.clear()
                 resources.finish()
 
             session.bind_reservation(
                 blocks, 0, slot, cleanup, host_full_blocks=blocks)
+            from flexkv.cache.mamba_pipeline import staging_op_failed
+            from flexkv.common.transfer import CompletionAwareCallback
+
+            def _watch(op_id, kind):
+                op = graph._op_map[op_id]
+                expects = op.mooncake_store_block_hashes is not None
+
+                def _cb(completed_op=None, op_id=op_id, kind=kind, expects=expects):
+                    failed = staging_op_failed(completed_op, expects_bitmap=expects)
+                    if not failed and kind == "state":
+                        session.note_state_ready()
+                    elif not failed and kind == "full":
+                        results = getattr(completed_op, "block_results", None)
+                        if results is None:
+                            session.note_full_prefix(end)
+                        else:
+                            ready = 0
+                            for bit in results:
+                                if not bit:
+                                    break
+                                ready += 1
+                            session.note_full_prefix(ready)
+                    elif failed and kind == "state":
+                        session.note_failure(state=True)
+                    session.note_read_finished(op_id)
+
+                return CompletionAwareCallback(_cb)
+
+            for op_id in full_ids:
+                session.op_callbacks[op_id] = _watch(op_id, "full")
+            session.op_callbacks[state_read] = _watch(state_read, "state")
         except Exception:
             resources.finish()
             raise
@@ -653,6 +722,21 @@ class MambaPlannerMixin:
                 and not getattr(self, "_mamba_prefetch_applying", False)):
             return self._get_mamba_from_session(
                 req, token_count, dp_client_id, count_only, strategy, session)
+        if (count_only and pipe.lookup_prefetch_split
+                and not getattr(self, "_mamba_prefetch_applying", False)):
+            from flexkv.cache.mamba_pipeline import should_prefetch
+            lookup = self.lookup_mamba(req, strategy)
+            if should_prefetch(lookup, self.tokens_per_block, pipe.min_load_tokens):
+                graph, prefetch = self.plan_mamba_host_prefetch(
+                    req, dp_client_id, strategy)
+                graph.mamba_prefetch_session = prefetch
+                end = lookup.mamba_blocks
+                mask = self._mamba_mask(
+                    token_count, req.block_start_idx * self.tokens_per_block,
+                    end * self.tokens_per_block, count_only)
+                # The host graph must not complete the GET. Launch swaps in
+                # the restore after the policy commits a prefix.
+                return graph, mask, (lambda: None), dict(prefetch.op_callbacks), -1
         sequence = self._mamba_sequence(req)
         source = None
         for device, engine in self._mamba_tiers(strategy):

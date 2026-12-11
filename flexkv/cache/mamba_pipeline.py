@@ -24,7 +24,7 @@ from __future__ import annotations
 import math
 import os
 from dataclasses import dataclass, field
-from typing import Any, Callable, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 _POLICIES = ("wait_complete", "timeout", "best_effort")
 
@@ -363,7 +363,13 @@ class MambaPrefetchSession:
     reservation_start: int = 0
     reservation_slot: Optional[int] = None
     host_full_blocks: Tuple[int, ...] = ()
+    op_callbacks: Dict[int, Callable] = field(default_factory=dict)
+    outstanding: set = field(default_factory=set)
+    submitted: bool = False
+    drop_all: bool = False
     _released: bool = False
+    _reclaim_pending: bool = False
+    _pending_commit: Optional[CommittedPrefix] = None
     _cleanup: Optional[Callable[[Sequence[int], Optional[int]], None]] = field(default=None, repr=False)
 
     @classmethod
@@ -440,18 +446,45 @@ class MambaPrefetchSession:
         return commit_prefix(self.lookup, self.progress)
 
     def keeps_snapshot(self, committed: Optional[CommittedPrefix] = None) -> bool:
+        if self.drop_all:
+            return False
         committed = self.commit() if committed is None else committed
         return keeps_deep_snapshot(self.lookup, self.progress, committed)
+
+    def mark_submitted(self, op_ids: Iterable[int]) -> None:
+        """Reads have been handed to the transfer engine. Do not reuse their buffers yet."""
+        self.submitted = True
+        self.outstanding.update(int(op_id) for op_id in op_ids)
+
+    def note_read_finished(self, op_id: int) -> None:
+        self.outstanding.discard(int(op_id))
+        if self._reclaim_pending and not self.outstanding:
+            self._reclaim_now(self._pending_commit)
 
     def release_uncommitted(self, committed: Optional[CommittedPrefix] = None) -> CommittedPrefix:
         """Free host blocks and the staging slot this commit does not keep.
 
-        Safe to call twice. A kept snapshot's slot stays allocated for restore.
+        If reads are still in flight, reclamation waits until each of them
+        has finished. A kept snapshot's slot stays allocated for restore.
+        ``request_abort`` sets ``drop_all`` so nothing is kept.
         """
         committed = self.commit() if committed is None else committed
         if self._released:
             return committed
+        if self._reclaim_pending:
+            return self._pending_commit or committed
+        if self.submitted and self.outstanding:
+            self._reclaim_pending = True
+            self._pending_commit = committed
+            return committed
+        return self._reclaim_now(committed)
+
+    def _reclaim_now(self, committed: Optional[CommittedPrefix]) -> CommittedPrefix:
+        committed = self.commit() if committed is None else committed
+        if self._released:
+            return committed
         self._released = True
+        self._reclaim_pending = False
         if self._cleanup is None:
             return committed
         if self.keeps_snapshot(committed):
@@ -472,8 +505,9 @@ class MambaPrefetchSession:
 
     def abort(self, reason: str = "request_abort") -> CommittedPrefix:
         self.progress.stop_reason = reason
-        committed = self.commit()
-        return self.release_uncommitted(committed)
+        if reason in ("request_abort", "reset", "shutdown", "cancelled"):
+            self.drop_all = True
+        return self.release_uncommitted()
 
 
 @dataclass
@@ -626,7 +660,9 @@ def build_pp_release_waves(
         graph.add_transfer_op(op)
         return graph
 
-    use_layers = bool(layerwise and num_layers > 0 and mamba_set)
+    # A stage with only Full layers still needs one op per layer so its
+    # eventfd tokens are posted. Mamba ids stay empty on those layers.
+    use_layers = bool(layerwise and num_layers > 0 and (mamba_set or full_src.size))
     if not use_layers:
         if full_src.size:
             per_layer = [key for key in keys if key.startswith("full:")]
@@ -678,14 +714,68 @@ def build_pp_release_waves(
     return waves
 
 
-def staging_op_failed(completed_op: Any) -> bool:
+def staging_op_failed(completed_op: Any, *, expects_bitmap: bool = False) -> bool:
+    """A key-addressed read with no bitmap is not a hit.
+
+    ``expects_bitmap`` is set for Mooncake REMOTE2H. A missing or short
+    result must not release the H2D that depends on that read.
+    """
     if completed_op is None:
-        return False
+        return bool(expects_bitmap)
     if bool(getattr(completed_op, "failed", False)):
         return True
     if bool(getattr(completed_op, "transfer_failed", False)):
         return True
     results = getattr(completed_op, "block_results", None)
+    if expects_bitmap and results is None:
+        return True
     if results is not None and (len(results) == 0 or not all(results)):
         return True
     return False
+
+
+def clamp_commit_to_agreed(
+    lookup: MambaLookup, committed: CommittedPrefix, agreed_blocks: int,
+) -> CommittedPrefix:
+    """Fit a commit to the prefix every rank agreed.
+
+    A deep checkpoint that does not fit is dropped. The CPU checkpoint is
+    kept only when it sits inside the agreed prefix. This never invents a
+    checkpoint at an arbitrary shorter boundary.
+    """
+    agreed = int(agreed_blocks)
+    if agreed < 0:
+        raise ValueError("agreed prefix must be non-negative")
+    full = min(int(committed.full_blocks), agreed)
+    if int(committed.mamba_blocks) <= full:
+        mamba = int(committed.mamba_blocks)
+    elif int(lookup.cpu_mamba_blocks) <= full:
+        mamba = int(lookup.cpu_mamba_blocks)
+    else:
+        mamba = 0
+    return CommittedPrefix(full_blocks=full, mamba_blocks=mamba, reason=committed.reason)
+
+
+def stage_release_layout(cache_config: Any, model_config: Any, pp_rank: int) -> Tuple[Tuple[int, ...], int]:
+    """Mamba layers and layer count for one PP stage.
+
+    Global group lists mix every stage's local indices. A stage must wait
+    only on its own layers. A stage with no Mamba groups still reports its
+    layer count so layerwise event tokens are posted.
+    """
+    mamba = getattr(cache_config, "mamba", None)
+    if mamba is not None and getattr(mamba, "has_pp_stage_layout", False):
+        groups = mamba.pp_stage_layer_groups(int(pp_rank))
+        layers: List[int] = []
+        for group in groups:
+            layers.extend(int(layer) for layer in (getattr(group, "layer_indices", ()) or ()))
+        stage_layers = getattr(model_config, "pp_stage_num_layers", None)
+        if stage_layers is not None:
+            num_layers = int(stage_layers[int(pp_rank)])
+        elif layers:
+            num_layers = max(layers) + 1
+        else:
+            num_layers = 0
+        return tuple(dict.fromkeys(layers)), num_layers
+    layers_all = mamba_layer_indices(cache_config)
+    return layers_all, resolved_num_layers(model_config, cache_config, layers_all)
