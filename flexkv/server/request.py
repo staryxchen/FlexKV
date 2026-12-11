@@ -127,6 +127,8 @@ class PutMatchRequest:
     compact_result: bool = False
     prepared_prefix: Any = None
     mamba_aware: bool = False
+    # None keeps the historical "this PUT is a request end" publish decision.
+    mamba_request_finished: Optional[bool] = None
 
 
 @dataclass

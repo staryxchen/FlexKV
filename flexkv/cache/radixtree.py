@@ -204,6 +204,10 @@ class RadixNode:
         new_node.parent = self.parent
         self.parent = new_node
         new_node.children[self.head_hash()] = self
+        # A sparse/capped boundary keeps Full KV with no checkpoint. The new
+        # prefix owns part of that Full KV, so it must survive the same cascade.
+        if not self.mamba_tombstone and self.mamba_host_slot < 0:
+            new_node.mamba_tombstone = False
         # self keeps its SWA and its SWA-LRU membership unchanged (its last page
         # is unchanged), so no SWA-LRU surgery is needed here.
         return new_node
@@ -412,6 +416,39 @@ class RadixTreeIndex:
         self._freed_mamba_slots = []
         return out
 
+    def prune_mamba_path(self, tail: RadixNode, cap: int) -> int:
+        """Unmount excess linear-continuation checkpoints on the path to ``tail``.
+
+        ``cap < 1`` keeps every checkpoint. The tail, forks (two or more
+        children), leaves, and any node with ``mamba_lock_ref > 0`` stay
+        mounted. Only an internal node with exactly one child is eligible,
+        shallowest first. Full KV is left in place. Returns how many
+        checkpoints were unmounted.
+        """
+        if cap < 1 or tail is None or tail.is_root():
+            return 0
+        holders: List[RadixNode] = []
+        node: Optional[RadixNode] = tail
+        while node is not None and not node.is_root():
+            if node.has_mamba():
+                holders.append(node)
+            node = node.parent
+        excess = len(holders) - cap
+        if excess <= 0:
+            return 0
+        freed = 0
+        for node in reversed(holders):
+            if excess <= 0:
+                break
+            if node is tail or node.mamba_lock_ref > 0 or node.num_children() != 1:
+                continue
+            self.record_freed_mamba_slot(node)
+            # The checkpoint is gone; the Full prefix stays anchored.
+            node.mamba_tombstone = False
+            freed += 1
+            excess -= 1
+        return freed
+
     def split_node(self, node: RadixNode, prefix_length: int) -> Optional[RadixNode]:
         """Split ``node`` after ``prefix_length`` blocks; return the PREFIX node.
 
@@ -526,6 +563,7 @@ class RadixTreeIndex:
         # Mamba handoff (I0): release parent's own (now-stale) Mamba, then move the
         # child's Mamba onto the merged node.
         self.record_freed_mamba_slot(node)          # frees parent's old slot (if any)
+        child_anchors_full = (not child.mamba_tombstone) and child_slot < 0
         if child_slot >= 0:
             self._mamba_lru_remove(child)           # detach the doomed child
             child.mamba_host_slot = -1
@@ -535,6 +573,8 @@ class RadixTreeIndex:
             else:
                 # root can't carry Mamba; free it rather than leak.
                 self._freed_mamba_slots.append(child_slot)
+        elif child_anchors_full and node is not self.root_node:
+            node.mamba_tombstone = False
 
     def match_prefix(self,
                     sequence: SequenceMeta,
@@ -910,7 +950,8 @@ class RadixTreeIndex:
         freed = np.array([], dtype=np.int64)
         freed_hashes = np.array([], dtype=np.int64)
         while (node is not None and not node.is_root() and node.is_leaf()
-               and not node.has_swa() and not node.has_mamba() and not node.in_use()):
+               and not node.has_swa() and not node.has_mamba()
+               and node.mamba_tombstone and not node.in_use()):
             parent = node.parent
             assert parent is not None
             parent.children.pop(node.head_hash(), None)

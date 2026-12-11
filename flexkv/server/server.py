@@ -538,6 +538,8 @@ class KVServer:
             **({"compact_result": True} if getattr(req, "compact_result", False) else {}),
             **({"mamba_aware": True} if getattr(req, "mamba_aware", False) else {}),
             **({"prepared_prefix": req.prepared_prefix} if getattr(req, "prepared_prefix", None) is not None else {}),
+            **({"mamba_request_finished": req.mamba_request_finished}
+               if getattr(req, "mamba_request_finished", None) is not None else {}),
         )
         response = Response(dp_client_id=req.dp_client_id,
                             task_id=req_id, mask=mask)

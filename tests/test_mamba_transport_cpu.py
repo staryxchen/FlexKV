@@ -276,6 +276,42 @@ class MambaUserConfigTests(unittest.TestCase):
         E["configure_mamba_pool"](m, c, groups)
         self.assertGreater(c.mamba.num_remote_slots, 0)
 
+    def test_checkpoint_policy_json_and_env(self):
+        sparse = E["MambaPoolConfig"](checkpoint_policy=" SPARSE ", max_states_per_path=4)
+        self.assertEqual(sparse.checkpoint_policy, "sparse")
+        self.assertEqual(sparse.max_states_per_path, 4)
+        self.assertEqual(E["MambaPoolConfig"]().checkpoint_policy, "dense")
+        self.assertIsNone(E["MambaPoolConfig"]().max_states_per_path)
+        for kwargs in (dict(checkpoint_policy="weekly"), dict(max_states_per_path=0),
+                       dict(max_states_per_path=True)):
+            with self.assertRaises(ValueError):
+                E["MambaPoolConfig"](**kwargs)
+        _, _, cache, _, user, _ = self.from_json(dict(
+            cpu_cache_gb=1, mamba={"checkpoint_policy": "sparse", "max_states_per_path": 4}))
+        self.assertEqual(user.mamba["checkpoint_policy"], "sparse")
+        self.assertEqual(cache.mamba.checkpoint_policy, "sparse")
+        self.assertEqual(cache.mamba.max_states_per_path, 4)
+        env = E.copy()
+        load("flexkv/common/config.py", env, {
+            "UserConfig", "load_user_config_from_env", "parse_path_list"})
+        with patch.dict(os.environ, {
+            "FLEXKV_MAMBA_CHECKPOINT_POLICY": "sparse",
+            "FLEXKV_CPU_CACHE_GB": "1",
+        }):
+            os.environ.pop("FLEXKV_MAMBA_MAX_STATES_PER_PATH", None)
+            os.environ.pop("FLEXKV_MAMBA_NUM_CPU_SLOTS", None)
+            loaded = env["load_user_config_from_env"]()
+        self.assertEqual(loaded.mamba["checkpoint_policy"], "sparse")
+        self.assertNotIn("max_states_per_path", loaded.mamba)
+        with patch.dict(os.environ, {
+            "FLEXKV_MAMBA_CHECKPOINT_POLICY": "dense",
+            "FLEXKV_MAMBA_MAX_STATES_PER_PATH": "-1",
+            "FLEXKV_CPU_CACHE_GB": "1",
+        }):
+            capped = env["load_user_config_from_env"]()
+        self.assertEqual(capped.mamba["checkpoint_policy"], "dense")
+        self.assertEqual(capped.mamba["max_states_per_path"], -1)
+
     def test_mooncake_log_limits_prefetch_only_rule_to_non_mamba(self):
         env, m, c, groups, _, _ = self.from_json(dict(cpu_cache_gb=1 / 1024,
             mamba={}, use_mooncake_store_backend=True, mooncake_store_config_path="store.json"))

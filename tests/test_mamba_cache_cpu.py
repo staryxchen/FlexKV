@@ -126,8 +126,10 @@ def ids(*values):
     return np.array(values, dtype=np.int64)
 
 
-def planner(slots=4, blocks=32):
-    cfg = types.SimpleNamespace(enabled=True, num_cpu_slots=slots)
+def planner(slots=4, blocks=32, policy="dense", cap=None):
+    cfg = types.SimpleNamespace(
+        enabled=True, num_cpu_slots=slots,
+        checkpoint_policy=policy, max_states_per_path=cap)
     engine = ENV["CacheEngine"](ENV["DeviceType"].CPU, blocks, TPB, 0,
                                  mamba_config=cfg)
     value = ENV["GlobalCacheEngine"].__new__(ENV["GlobalCacheEngine"])
@@ -148,12 +150,20 @@ def planner(slots=4, blocks=32):
     return value
 
 
-def put(value, tokens, namespace=None, end=None):
+def put(value, tokens, namespace=None, end=None, request_finished=None):
     tokens = np.asarray(tokens, dtype=np.int64)
     mask = None if end is None else np.arange(len(tokens)) < end
     size = len(tokens) if end is None else end
+    kwargs = {}
+    if request_finished is not None:
+        kwargs["mamba_request_finished"] = request_finished
     return value.put(1, tokens, mask, np.arange(size, dtype=np.int64), 0,
-                     namespace=namespace, mamba_aware=True)
+                     namespace=namespace, mamba_aware=True, **kwargs)
+
+
+def mamba_ops(graph):
+    return [op for op in graph._op_map.values()
+            if getattr(op, "pool_id", None) == ENV["PoolId"].MAMBA]
 
 
 def get(value, tokens, namespace=None, end=None, begin=0, compact=False):
@@ -791,6 +801,240 @@ class MambaLayerwisePPTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "stage-local"):
             engine._assign_layerwise_op_to_workers(op)
         self.assertEqual(len(received[0]), 1)
+
+
+def _quiet(test, engine):
+    test.assertEqual(engine.mamba_pool.num_used, engine.index.total_mamba_slots())
+    test.assertEqual(engine.mempool.num_used_blocks, engine.index.total_cached_blocks())
+    queue = [engine.index.root_node]
+    while queue:
+        node = queue.pop()
+        test.assertEqual(node.mamba_lock_ref, 0)
+        test.assertEqual(node.lock_cnt, 0)
+        queue.extend(node.children.values())
+
+
+class MambaSparseCheckpointTests(unittest.TestCase):
+    def test_policy_matrix_and_rejected_settings(self):
+        decide = ENV["should_publish_mamba_checkpoint"]
+        self.assertTrue(decide(
+            "dense", False, end_blocks=4, full_hit_blocks=2, mamba_hit_blocks=0,
+            boundary_children=1, split_boundary=False))
+        self.assertTrue(decide(
+            "sparse", None, end_blocks=4, full_hit_blocks=2, mamba_hit_blocks=0,
+            boundary_children=1, split_boundary=False))
+        self.assertTrue(decide(
+            "sparse", True, end_blocks=4, full_hit_blocks=2, mamba_hit_blocks=0,
+            boundary_children=1, split_boundary=False))
+        self.assertFalse(decide(
+            "sparse", False, end_blocks=4, full_hit_blocks=2, mamba_hit_blocks=0,
+            boundary_children=0, split_boundary=False))
+        self.assertFalse(decide(
+            "sparse", False, end_blocks=4, full_hit_blocks=4, mamba_hit_blocks=0,
+            boundary_children=1, split_boundary=False))
+        self.assertTrue(decide(
+            "sparse", False, end_blocks=4, full_hit_blocks=4, mamba_hit_blocks=0,
+            boundary_children=2, split_boundary=False))
+        self.assertTrue(decide(
+            "sparse", False, end_blocks=4, full_hit_blocks=4, mamba_hit_blocks=0,
+            boundary_children=None, split_boundary=True))
+        self.assertFalse(decide(
+            "sparse", False, end_blocks=4, full_hit_blocks=4, mamba_hit_blocks=4,
+            boundary_children=2, split_boundary=True))
+        settings = ENV["mamba_checkpoint_settings"]
+        self.assertEqual(settings(types.SimpleNamespace(
+            mamba=types.SimpleNamespace(checkpoint_policy="sparse"))), ("sparse", 1))
+        self.assertEqual(settings(types.SimpleNamespace(
+            mamba=types.SimpleNamespace(checkpoint_policy="dense"))), ("dense", -1))
+        self.assertEqual(settings(types.SimpleNamespace(
+            mamba=types.SimpleNamespace(
+                checkpoint_policy="sparse", max_states_per_path=-1))), ("sparse", -1))
+        for bad in (
+            types.SimpleNamespace(checkpoint_policy="weekly"),
+            types.SimpleNamespace(checkpoint_policy="sparse", max_states_per_path=0),
+            types.SimpleNamespace(checkpoint_policy="dense", max_states_per_path=True),
+        ):
+            with self.assertRaises(ValueError):
+                settings(types.SimpleNamespace(mamba=bad))
+
+    def test_dense_unfinished_put_still_publishes(self):
+        value = planner()
+        plan = put(value, range(4), request_finished=False)
+        self.assertEqual(len(mamba_ops(plan[0])), 1)
+        complete(plan)
+        engine = value.cpu_cache_engine
+        self.assertEqual(engine.match(seq(range(4))).mamba_hit_blocks, 2)
+        _quiet(self, engine)
+
+    def test_continuation_keeps_only_the_request_end(self):
+        value = planner(policy="sparse", cap=1)
+        engine = value.cpu_cache_engine
+        for length, finished in ((4, False), (8, False), (12, True)):
+            plan = put(value, range(length), request_finished=finished)
+            self.assertEqual(len(mamba_ops(plan[0])), int(finished))
+            complete(plan)
+            self.assertEqual(engine.match(seq(range(length))).num_matched_blocks,
+                             length // TPB)
+        final = engine.match(seq(range(12)))
+        self.assertEqual(final.mamba_hit_blocks, 6)
+        self.assertEqual(engine.index.total_mamba_slots(), 1)
+        self.assertEqual(engine.match(seq(range(4))).mamba_hit_blocks, 0)
+        self.assertEqual(engine.match(seq(range(4))).num_matched_blocks, 2)
+        # Five blocks stop inside the tail node, so its checkpoint stays hidden.
+        interior = engine.match(seq(range(10)))
+        self.assertEqual(interior.num_matched_blocks, 5)
+        self.assertEqual(interior.mamba_hit_blocks, 0)
+        _quiet(self, engine)
+
+    def test_repeated_unfinished_leaf_does_not_publish(self):
+        value = planner(policy="sparse")
+        complete(put(value, range(4), request_finished=False))
+        plan = put(value, range(4), request_finished=False)
+        self.assertEqual(plan[0].num_ops, 0)
+        self.assertEqual(value.cpu_cache_engine.mamba_pool.num_used, 0)
+        _quiet(self, value.cpu_cache_engine)
+
+    def test_split_boundary_and_fork_are_published(self):
+        value = planner(policy="sparse", cap=1)
+        engine = value.cpu_cache_engine
+        complete(put(value, range(8)))
+        plan = put(value, range(4), request_finished=False)
+        self.assertEqual(len(mamba_ops(plan[0])), 1)
+        complete(plan)
+        prefix = engine.match(seq(range(4)))
+        self.assertEqual(prefix.mamba_hit_blocks, 2)
+        self.assertEqual(prefix.last_mamba_node.num_children(), 1)
+        # The original tail checkpoint survives the split on the suffix.
+        self.assertEqual(engine.match(seq(range(8))).mamba_hit_blocks, 4)
+        sibling = list(range(4)) + [100, 101, 102, 103]
+        complete(put(value, sibling))
+        fork = engine.match(seq(range(4))).last_mamba_node
+        self.assertEqual(fork.num_children(), 2)
+        self.assertTrue(fork.has_mamba())
+        self.assertEqual(engine.match(seq(sibling)).mamba_hit_blocks, 4)
+        # A later unfinished store that lands on the fork reuses it.
+        again = put(value, range(4), request_finished=False)
+        self.assertEqual(again[0].num_ops, 0)
+        again[2]()
+        self.assertTrue(fork.has_mamba())
+        self.assertGreaterEqual(engine.index.total_mamba_slots(), 2)
+        _quiet(self, engine)
+
+    def test_path_cap_drops_linear_ancestors_and_keeps_pins(self):
+        value = planner(policy="sparse", cap=1)
+        engine = value.cpu_cache_engine
+        complete(put(value, range(4)))
+        first = engine.match(seq(range(4))).last_mamba_node
+        first.inc_mamba_lock_ref()
+        complete(put(value, range(8)))
+        self.assertTrue(first.has_mamba())
+        self.assertEqual(engine.match(seq(range(8))).mamba_hit_blocks, 4)
+        first.dec_mamba_lock_ref()
+        complete(put(value, range(12)))
+        self.assertFalse(first.has_mamba())
+        self.assertFalse(first.mamba_tombstone)
+        self.assertEqual(engine.match(seq(range(12))).mamba_hit_blocks, 6)
+        self.assertEqual(engine.match(seq(range(8))).num_matched_blocks, 4)
+        self.assertEqual(engine.match(seq(range(8))).mamba_hit_blocks, 0)
+        self.assertEqual(engine.index.total_mamba_slots(), 1)
+        _quiet(self, engine)
+
+    def test_explicit_unlimited_cap_keeps_the_linear_chain(self):
+        value = planner(policy="sparse", cap=-1)
+        engine = value.cpu_cache_engine
+        complete(put(value, range(4)))
+        complete(put(value, range(8)))
+        self.assertEqual(engine.match(seq(range(4))).mamba_hit_blocks, 2)
+        self.assertEqual(engine.match(seq(range(8))).mamba_hit_blocks, 4)
+        self.assertEqual(engine.index.total_mamba_slots(), 2)
+        _quiet(self, engine)
+
+    def test_evict_leaf_keeps_anchored_full_prefix(self):
+        value = planner(policy="sparse", cap=1)
+        engine = value.cpu_cache_engine
+        complete(put(value, range(4), request_finished=False))
+        prefix = engine.match(seq(range(4))).last_node
+        self.assertFalse(prefix.has_mamba())
+        self.assertFalse(prefix.mamba_tombstone)
+        complete(put(value, range(8)))
+        freed_blocks, freed = engine.index.evict_mamba(1)
+        self.assertEqual(freed, 1)
+        self.assertEqual(set(freed_blocks.tolist()), {2, 3})
+        self.assertEqual(engine.index.total_cached_blocks(), 2)
+        self.assertIs(engine.match(seq(range(4))).last_node, prefix)
+        self.assertEqual(engine.match(seq(range(4))).num_matched_blocks, 2)
+        self.assertEqual(engine.match(seq(range(4))).mamba_hit_blocks, 0)
+        engine.mempool.recycle_blocks(freed_blocks)
+        engine._drain_unmounted_mamba_slots()
+        _quiet(self, engine)
+
+    def test_split_and_merge_preserve_checkpoint_and_full_anchor(self):
+        tree = ENV["RadixTreeIndex"](TPB)
+        node = tree.insert(seq(range(8)), ids(0, 1, 2, 3))
+        tree.set_mamba(node, 5)
+        prefix = tree.split_node(node, 2)
+        self.assertFalse(prefix.has_mamba())
+        self.assertTrue(prefix.mamba_tombstone)
+        self.assertEqual(node.mamba_host_slot, 5)
+        self.assertTrue(node.has_mamba())
+        anchored = tree.insert(seq(range(20, 28)), ids(6, 7, 8, 9))
+        anchored.mamba_tombstone = False
+        anchor_prefix = tree.split_node(anchored, 2)
+        self.assertFalse(anchor_prefix.mamba_tombstone)
+        self.assertFalse(anchored.mamba_tombstone)
+        self.assertFalse(anchor_prefix.has_mamba())
+        tree.merge_child(anchor_prefix)
+        self.assertFalse(anchor_prefix.mamba_tombstone)
+        self.assertFalse(anchor_prefix.has_mamba())
+        self.assertEqual(anchor_prefix.num_children(), 0)
+
+    def test_direct_prune_skips_forks_leaves_and_pins(self):
+        tree = ENV["RadixTreeIndex"](TPB)
+        first = tree.insert(seq(range(4)), ids(0, 1))
+        second = tree.insert(seq(range(8)), ids(2, 3))
+        third = tree.insert(seq(range(12)), ids(4, 5))
+        tree.set_mamba(first, 0)
+        tree.set_mamba(second, 1)
+        tree.set_mamba(third, 2)
+        second.inc_mamba_lock_ref()
+        self.assertEqual(tree.prune_mamba_path(third, 1), 1)
+        self.assertFalse(first.has_mamba())
+        self.assertFalse(first.mamba_tombstone)
+        self.assertTrue(second.has_mamba())
+        self.assertTrue(third.has_mamba())
+        second.dec_mamba_lock_ref()
+        self.assertEqual(tree.prune_mamba_path(third, 1), 1)
+        self.assertFalse(second.has_mamba())
+        self.assertEqual(tree.drain_freed_mamba_slots(), [0, 1])
+        # A fork is not a linear continuation, so the cap leaves it mounted.
+        fork = tree.match_prefix(seq(range(4))).last_node
+        other = tree.insert(seq(list(range(4)) + [9, 9, 9, 9]), ids(6, 7))
+        tree.set_mamba(fork, 3)
+        tree.set_mamba(other, 4)
+        self.assertEqual(fork.num_children(), 2)
+        self.assertEqual(tree.prune_mamba_path(other, 1), 0)
+        self.assertTrue(fork.has_mamba())
+        self.assertTrue(other.has_mamba())
+
+    def test_batch_forwards_request_finished(self):
+        tokens = np.arange(4, dtype=np.int64)
+        for policy, finished, expect_state in (
+            ("dense", False, 1),
+            ("sparse", False, 0),
+            ("sparse", True, 1),
+        ):
+            with self.subTest(policy=policy, finished=finished):
+                value = planner(policy=policy, cap=1)
+                engine = MambaTaskIntegrationTests.task_engine(value)
+                task_id, _mask, needs = engine.put_match_batch([dict(
+                    token_ids=tokens, mamba_aware=True,
+                    mamba_request_finished=finished,
+                )])[0]
+                self.assertTrue(needs)
+                self.assertEqual(len(mamba_ops(engine.tasks[task_id].graph)), expect_state)
+                engine._cancel_task(task_id)
+                self.assertEqual(value.cpu_cache_engine.mamba_pool.num_used, 0)
+                self.assertTrue(value.cpu_cache_engine.index.is_empty())
 
 
 if __name__ == "__main__":

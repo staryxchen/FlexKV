@@ -737,6 +737,42 @@ public:
     mamba_lru_remove(node);
   }
 
+  // Drop unpinned linear-continuation checkpoints on the path to ``tail`` until
+  // at most ``cap`` live checkpoints remain. cap < 1 keeps every checkpoint.
+  // The tail, forks, leaves, and mamba_lock_ref > 0 nodes stay mounted. Full KV
+  // is untouched. Freed slots land in freed_mamba_slots. Mirrors
+  // RadixTreeIndex.prune_mamba_path.
+  int prune_mamba_path(CRadixNode *tail, int cap) {
+    if (cap < 1 || tail == nullptr || is_root(tail)) {
+      return 0;
+    }
+    std::vector<CRadixNode *> holders;
+    for (CRadixNode *node = tail; node != nullptr && !is_root(node);
+         node = node->get_parent()) {
+      if (node->has_mamba()) {
+        holders.push_back(node);
+      }
+    }
+    int excess = static_cast<int>(holders.size()) - cap;
+    if (excess <= 0) {
+      return 0;
+    }
+    int freed = 0;
+    for (auto it = holders.rbegin(); it != holders.rend() && excess > 0; ++it) {
+      CRadixNode *node = *it;
+      if (node == tail || node->get_mamba_lock_ref() > 0 ||
+          node->get_num_children() != 1) {
+        continue;
+      }
+      record_freed_mamba_slot(node);
+      // The checkpoint is gone; the Full prefix stays anchored.
+      node->set_mamba_tombstone(false);
+      freed++;
+      excess--;
+    }
+    return freed;
+  }
+
   // Mamba-only eviction: reclaim `num_mamba_evicted` Mamba slots without touching
   // Full KV where possible (§6.2). Returns the freed full physical blocks (from
   // any leaf deletions) as a tensor; freed Mamba slots go into freed_mamba_slots.

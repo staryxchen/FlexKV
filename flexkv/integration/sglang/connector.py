@@ -2572,6 +2572,7 @@ class FlexKVConnector:
         sglang_req_id: Any = _SGLANG_REQ_ID_UNSET,
         namespace: Optional[List[str]] = None,
         state_slot: Optional[int] = None,
+        mamba_request_finished: Optional[bool] = None,
     ) -> int:
         """Ordinary adapter entry point; snapshot before the shared batch path."""
         swa_indices = None
@@ -2584,6 +2585,9 @@ class FlexKVConnector:
             kv_indices=self._to_cpu_int64(kv_indices),
             swa_indices=swa_indices, sglang_req_id=sglang_req_id,
             namespace=namespace, state_slot=state_slot,
+            **({} if mamba_request_finished is None else {
+                "mamba_request_finished": bool(mamba_request_finished),
+            }),
         )])[0]
 
     def store_kv_batch(self, stores: Sequence[dict]) -> List[int]:
@@ -2695,6 +2699,12 @@ class FlexKVConnector:
             minimum, maximum = self._sync_ctx.all_reduce_minmax_values(local_slots, skip_pp=True)
             if minimum != maximum:
                 raise ValueError("Mamba store state_slot differs across TP ranks")
+            local_finished = [
+                0 if s.get("mamba_request_finished") is False else 1 for s in snapshots]
+            finished_min, finished_max = self._sync_ctx.all_reduce_minmax_values(
+                local_finished, skip_pp=True)
+            if finished_min != finished_max:
+                raise ValueError("Mamba request-finished flag differs across TP ranks")
         if getattr(self, "_arrival_lookup_enabled", False) and self._sync_ctx.is_sync_leader:
             self._guard_arrival_lookups(snapshots, prepared)
         return _StoreAdmission(
@@ -2740,6 +2750,8 @@ class FlexKVConnector:
                     compact_result=os.getenv("FLEXKV_COMPACT_PUT", "1") != "0",
                     **({"mamba_aware": batch.stores[i].get("mamba_slot_mapping") is not None}
                        if self.has_mamba else {}),
+                    **({"mamba_request_finished": bool(batch.stores[i]["mamba_request_finished"])}
+                       if "mamba_request_finished" in batch.stores[i] else {}),
                 )
                 for i in batch.positions
             ]

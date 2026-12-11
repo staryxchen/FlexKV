@@ -200,6 +200,7 @@ class KVDPClient:
         compact_result: bool = False,
         prepared_prefix=None,
         mamba_aware: bool = False,
+        mamba_request_finished: Optional[bool] = None,
     ) -> Optional[Tuple[int, np.ndarray]]:
         req = PutMatchRequest(
             dp_client_id=self.dp_client_id,
@@ -210,6 +211,7 @@ class KVDPClient:
             compact_result=compact_result,
             prepared_prefix=prepared_prefix,
             mamba_aware=mamba_aware,
+            mamba_request_finished=mamba_request_finished,
         )
         self.send_to_server.send_pyobj(req)
         response: Response = self.recv_from_server.recv_pyobj()
