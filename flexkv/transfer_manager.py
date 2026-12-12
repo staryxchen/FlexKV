@@ -1331,13 +1331,12 @@ class TransferManagerInterProcessHandle(TransferManagerHandleBase):
             while not should_exit:
                 try:
                     # Event-driven: wait for command OR finished_ops.
-                    # A short timeout covers a missed queue wakeup: multiprocessing
-                    # .Queue can deliver the item after select already consumed
-                    # the pipe byte, and empty() is not a reliable check.
                     # Graceful exit via {'type': 'shutdown'} command (or SIGTERM→SystemExit).
-                    events = sel.select(timeout=0.05)
+                    events = sel.select(timeout=None)
 
                     # Process all events
+                    has_finished_ops = False
+
                     for key, mask in events:
                         if key.data == "command":
                             # New command available
@@ -1373,31 +1372,34 @@ class TransferManagerInterProcessHandle(TransferManagerHandleBase):
                             nvtx.end_range(inner_range)
 
                         elif key.data == "finished_ops":
-                            # Drained below. The flag alone is not enough:
-                            # the item can land after this event is consumed.
-                            pass
+                            has_finished_ops = True
 
                         elif key.data == "gpu_control":
                             # ZeroMQ exposes an edge-triggered FD, so one event
                             # must consume every request that is already queued.
                             transfer_manager.drain_gpu_control_requests()
 
-                    # Always drain. select can miss the queue, and empty() can
-                    # be true while a just-finished op is still with the feeder.
-                    if not should_exit:
+                    if has_finished_ops and not should_exit:
                         inner_range = nvtx.start_range(
                             message="TransferManagerInter.process_worker.results", color="red"
                         )
                         try:
                             finished_ops = []
                             completed_queue = transfer_manager.transfer_engine.completed_queue
-                            while True:
+                            while not completed_queue.empty():
                                 try:
                                     finished_ops.append(completed_queue.get_nowait())
                                 except queue.Empty:
                                     break
 
                             if finished_ops:
+                                from flexkv.common.debug import log_hop
+                                for completed_op in finished_ops:
+                                    log_hop(
+                                        "manager_send", graph=completed_op.graph_id,
+                                        op=completed_op.op_id, type=completed_op.transfer_type,
+                                        q=id(completed_queue),
+                                    )
                                 result_conn.send(finished_ops)
                         except Exception as e:
                             flexkv_logger.error(f"Error collecting finished ops: {e}")
@@ -1557,6 +1559,12 @@ class TransferManagerInterProcessHandle(TransferManagerHandleBase):
                         finished_ops.extend(self.result_parent_conn.recv())
                         while self.result_parent_conn.poll():
                             finished_ops.extend(self.result_parent_conn.recv())
+                        from flexkv.common.debug import log_hop
+                        for completed_op in finished_ops:
+                            log_hop(
+                                "parent_recv", graph=completed_op.graph_id,
+                                op=completed_op.op_id, type=completed_op.transfer_type,
+                            )
                         return finished_ops
             except EOFError:
                 self._check_worker_health()

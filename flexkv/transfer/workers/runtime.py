@@ -751,6 +751,14 @@ class TransferWorkerBase(ABC):
                 self.finished_ops_queue.put((op.transfer_op_id, True, metrics))
             else:
                 self.finished_ops_queue.put((op.transfer_op_id, False, None))
+            from flexkv.common.debug import log_hop
+            log_hop(
+                "worker_put", graph=getattr(op, "transfer_graph_id", None),
+                op=op.transfer_op_id,
+                type=getattr(getattr(op, "transfer_type", None), "value", None),
+                q=id(self.finished_ops_queue),
+                detail="ok" if transfer_status else "fail",
+            )
         except Exception as e:
             flexkv_logger.error(
                 f"[worker {self.worker_id}] failed to report result "
