@@ -1,15 +1,7 @@
 # External backend adapters for FlexKV.
-# Currently provides the mooncake-store distributed KV cache backend.
-from flexkv.external.mooncake_store_utils import (
-    MooncakeStoreConfig,
-    MooncakeStoreClient,
-    MooncakeStoreCacheEngine,
-)
-from flexkv.external.mooncake_fault_inject import (
-    inject_mooncake_fault,
-    is_mooncake_fault_inject_enabled,
-    reset_mooncake_fault_rng,
-)
+# Mooncake imports the native extension, so the names below stay lazy: a
+# pure-Python helper such as mooncake_store_keys can be imported without it.
+# ``from flexkv.external import MooncakeStoreConfig`` still resolves via __getattr__.
 
 __all__ = [
     "MooncakeStoreConfig",

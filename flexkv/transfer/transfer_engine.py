@@ -366,6 +366,25 @@ class TransferEngine:
             ],
         )
 
+    def _mamba_stage_layout(self, pp_rank: int):
+        """Stage view of the layer-packed slot, or None when packing is off."""
+        mcfg = self.cache_config.mamba
+        if (mcfg is None or not mcfg.layer_contiguous_slots
+                or not mcfg.layer_groups):
+            return None
+        from flexkv.transfer.mamba_layout import compile_mamba_stage_layout
+        if mcfg.has_pp_stage_layout:
+            stage_slice = mcfg.pp_stage_group_slice(pp_rank)
+        else:
+            stage_slice = slice(0, len(mcfg.layer_groups))
+        return compile_mamba_stage_layout(
+            mcfg.layer_groups,
+            stage_slice,
+            tp_size=self.model_config.tp_size,
+            layer_contiguous=True,
+            stage_group_counts=mcfg.pp_stage_group_counts,
+        )
+
     def _get_mamba_kwargs(self, worker_key: WorkerKey) -> dict:
         if not getattr(self, "_has_mamba", False):
             return {}
@@ -378,13 +397,24 @@ class TransferEngine:
         mg = self._get_multi_group_kwargs(worker_key, pool_id=PoolId.MAMBA)
         if not mg:
             raise ValueError(f"Missing Mamba registration for worker {worker_key}")
-        return dict(
+        kwargs = dict(
             mamba_cpu_blocks=self._mamba_cpu_handle.get_worker_tensor(),
             mamba_cpu_kv_layout=self._mamba_cpu_handle.kv_layout,
             mamba_layer_groups=mg["layer_groups"],
             mamba_gpu_blocks_per_group=mg["gpu_blocks_per_group"],
             mamba_gpu_layouts_per_group=mg["gpu_layouts_per_group"],
         )
+        mcfg = self.cache_config.mamba
+        if mcfg is not None and (
+                mcfg.layer_contiguous_slots or mcfg.batched_layer_kernel
+                or mcfg.index_off_copy_stream):
+            kwargs.update(
+                mamba_layer_contiguous_slots=mcfg.layer_contiguous_slots,
+                mamba_batched_layer_kernel=mcfg.batched_layer_kernel,
+                mamba_index_off_copy_stream=mcfg.index_off_copy_stream,
+                mamba_slot_layout=self._mamba_stage_layout(worker_key.pp_rank),
+            )
+        return kwargs
 
     def _get_swa_kwargs(self, worker_key: WorkerKey) -> dict:
         """SWA pool args, for any worker that carries SWA as a second pool.
@@ -509,14 +539,21 @@ class TransferEngine:
             and self.cache_config.mamba.has_pp_stage_layout
             and self.cache_config.mamba.pp_stage_layer_groups(worker_key.pp_rank)
         ):
-            kwargs["mamba_stage_host_regions"] = compile_stage_host_regions(
-                self.cache_config.mamba.layer_groups,
-                self.cache_config.mamba.pp_stage_group_slice(worker_key.pp_rank),
-                self._mamba_cpu_handle.kv_layout,
-                1,
-                torch.uint8,
-                allow_empty=True,
-            )
+            stage_layout = self._mamba_stage_layout(worker_key.pp_rank)
+            if stage_layout is not None and stage_layout.stride_uniform:
+                kwargs["mamba_stage_host_regions"] = stage_layout.host_regions
+            else:
+                # Irregular packing is moved by the batched kernel, which does
+                # not consume these stride regions.  Group-major (the default)
+                # keeps the historical compiler.
+                kwargs["mamba_stage_host_regions"] = compile_stage_host_regions(
+                    self.cache_config.mamba.layer_groups,
+                    self.cache_config.mamba.pp_stage_group_slice(worker_key.pp_rank),
+                    self._mamba_cpu_handle.kv_layout,
+                    1,
+                    torch.uint8,
+                    allow_empty=True,
+                )
         return kwargs
 
     def _create_gds_worker(

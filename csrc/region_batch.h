@@ -120,6 +120,19 @@ struct RegionRequest {
   // each with its own local numbering, and it is the *model* layer the
   // consumer waits on.
   int milestone_layer = -1;
+  // Layer-packed Mamba: one kernel moves every member of this original layer
+  // across the whole slot batch.  ``covered`` requests belong to that kernel
+  // and must not launch a second copy.  Both stay false on every historical
+  // request, so the per-region path is unchanged.
+  bool mamba_batch_leader = false;
+  bool mamba_batch_covered = false;
+  int64_t mamba_host_base = 0;
+  int64_t mamba_host_layer_offset = 0;
+  int64_t mamba_slot_stride = 0;
+  std::vector<int> mamba_member_region;
+  std::vector<int> mamba_member_local_layer;
+  std::vector<int64_t> mamba_member_offset;
+  std::vector<int64_t> mamba_member_bytes;
 };
 
 class RegionBatchGroup {
@@ -238,6 +251,11 @@ private:
 
   // The rank-local slice of one request, i.e. exactly what a backend needs.
   RegionTransferArgs build_args(const RegionRequest &req, int rank) const;
+
+  // One request on one rank's stream.  A Mamba batch leader launches the
+  // fused layer kernel; a covered request is a no-op; everything else is the
+  // historical per-region launch.
+  void launch_one(const RegionRequest &req, int rank, cudaStream_t stream);
 
   // Whether ``rank`` participates in this request at all.  Only rank-shared
   // D2H can answer false (rank0_only's non-designated ranks, layer_parallel's

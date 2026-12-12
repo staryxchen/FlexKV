@@ -112,6 +112,7 @@ def build_region_batch(
     num_kv_heads: int = 1,
     ce_gather_threads: int = 4,
     ce_gather_nt: bool = True,
+    index_off_copy_stream: bool = False,
 ) -> "c_ext.RegionBatchGroup":
     """Construct the C++ group, validating every region first."""
     if not region_batch_available():
@@ -134,6 +135,7 @@ def build_region_batch(
         num_kv_heads=num_kv_heads,
         ce_gather_threads=ce_gather_threads,
         ce_gather_nt=ce_gather_nt,
+        index_off_copy_stream=index_off_copy_stream,
     )
 
 

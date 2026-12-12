@@ -581,7 +581,8 @@ PYBIND11_MODULE(c_ext, m) {
                        bool is_blockfirst,
                        int num_kv_heads,
                        int ce_gather_threads,
-                       bool ce_gather_nt) {
+                       bool ce_gather_nt,
+                       bool index_off_copy_stream) {
             flexkv::CETransferConfig cfg;
             cfg.segment_threshold = ce_segment_threshold;
             cfg.path_opt_enabled = ce_path_opt;
@@ -591,6 +592,7 @@ PYBIND11_MODULE(c_ext, m) {
             cfg.num_kv_heads = num_kv_heads;
             cfg.gather_threads = ce_gather_threads;
             cfg.gather_nt = ce_gather_nt;
+            cfg.index_off_copy_stream = index_off_copy_stream;
              return new flexkv::TPTransferThreadGroup(
                  num_gpus, gpu_block_ptrs_flat, num_tensors_per_gpu,
                  cpu_blocks_ptr, num_layers, gpu_kv_strides_in_bytes,
@@ -615,7 +617,8 @@ PYBIND11_MODULE(c_ext, m) {
            py::arg("is_blockfirst") = false,
            py::arg("num_kv_heads") = 1,
            py::arg("ce_gather_threads") = 4,
-           py::arg("ce_gather_nt") = true)
+           py::arg("ce_gather_nt") = true,
+           py::arg("index_off_copy_stream") = false)
       .def("update_gpu_block_ptrs",
            &flexkv::TPTransferThreadGroup::update_gpu_block_ptrs,
            py::arg("gpu_block_ptrs_flat"))
@@ -733,7 +736,25 @@ PYBIND11_MODULE(c_ext, m) {
       .def_readwrite("designated_rank",
                      &flexkv::RegionRequest::designated_rank)
       .def_readwrite("milestone_layer",
-                     &flexkv::RegionRequest::milestone_layer);
+                     &flexkv::RegionRequest::milestone_layer)
+      .def_readwrite("mamba_batch_leader",
+                     &flexkv::RegionRequest::mamba_batch_leader)
+      .def_readwrite("mamba_batch_covered",
+                     &flexkv::RegionRequest::mamba_batch_covered)
+      .def_readwrite("mamba_host_base",
+                     &flexkv::RegionRequest::mamba_host_base)
+      .def_readwrite("mamba_host_layer_offset",
+                     &flexkv::RegionRequest::mamba_host_layer_offset)
+      .def_readwrite("mamba_slot_stride",
+                     &flexkv::RegionRequest::mamba_slot_stride)
+      .def_readwrite("mamba_member_region",
+                     &flexkv::RegionRequest::mamba_member_region)
+      .def_readwrite("mamba_member_local_layer",
+                     &flexkv::RegionRequest::mamba_member_local_layer)
+      .def_readwrite("mamba_member_offset",
+                     &flexkv::RegionRequest::mamba_member_offset)
+      .def_readwrite("mamba_member_bytes",
+                     &flexkv::RegionRequest::mamba_member_bytes);
 
   py::class_<flexkv::RegionBatchGroup>(m, "RegionBatchGroup")
       .def(py::init([](const std::vector<int64_t> &gpu_device_ids,
@@ -741,7 +762,8 @@ PYBIND11_MODULE(c_ext, m) {
                        int64_t ce_segment_threshold, bool ce_path_opt,
                        int ce_force_path, bool ce_enable_memcpy2d,
                        bool is_blockfirst, int num_kv_heads,
-                       int ce_gather_threads, bool ce_gather_nt) {
+                       int ce_gather_threads, bool ce_gather_nt,
+                       bool index_off_copy_stream) {
              flexkv::CETransferConfig cfg;
              cfg.segment_threshold = ce_segment_threshold;
              cfg.path_opt_enabled = ce_path_opt;
@@ -751,6 +773,7 @@ PYBIND11_MODULE(c_ext, m) {
              cfg.num_kv_heads = num_kv_heads;
              cfg.gather_threads = ce_gather_threads;
              cfg.gather_nt = ce_gather_nt;
+             cfg.index_off_copy_stream = index_off_copy_stream;
              return new flexkv::RegionBatchGroup(gpu_device_ids, regions, cfg);
            }),
            py::arg("gpu_device_ids"), py::arg("regions"),
@@ -758,7 +781,8 @@ PYBIND11_MODULE(c_ext, m) {
            py::arg("ce_force_path") = -1,
            py::arg("ce_enable_memcpy2d") = false,
            py::arg("is_blockfirst") = false, py::arg("num_kv_heads") = 1,
-           py::arg("ce_gather_threads") = 4, py::arg("ce_gather_nt") = true)
+           py::arg("ce_gather_threads") = 4, py::arg("ce_gather_nt") = true,
+           py::arg("index_off_copy_stream") = false)
       .def_property_readonly("num_regions",
                              &flexkv::RegionBatchGroup::num_regions)
       .def_property_readonly("num_gpus", &flexkv::RegionBatchGroup::num_gpus)
