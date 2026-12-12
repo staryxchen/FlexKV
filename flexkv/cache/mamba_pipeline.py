@@ -810,6 +810,43 @@ def clamp_commit_to_agreed(
     return CommittedPrefix(full_blocks=full, mamba_blocks=mamba, reason=committed.reason)
 
 
+def _stage_layer_count(model_config: Any, pp_rank: int) -> int:
+    """How many original layers this PP stage's eventfd table has."""
+    stage_layers = getattr(model_config, "pp_stage_num_layers", None)
+    if stage_layers is not None:
+        return int(stage_layers[int(pp_rank)])
+    per_stage = getattr(model_config, "num_layers_per_pp_stage", None)
+    pp_size = int(getattr(model_config, "pp_size", 1) or 1)
+    if isinstance(per_stage, int) and per_stage > 0 and pp_size > 1:
+        return int(per_stage)
+    return int(getattr(model_config, "num_layers", 0) or 0)
+
+
+def localize_stage_layers(
+    indices: Sequence[int],
+    pp_rank: int,
+    num_layers: int,
+    stage_counts: Optional[Sequence[int]] = None,
+) -> Tuple[int, ...]:
+    """Map original layer ids onto this stage's local eventfd indices.
+
+    A stage group may store global ids. The layerwise worker and the
+    consumer both index the stage from 0, so a global id past the stage
+    length would never post that stage's layer token.
+    """
+    raw = [int(layer) for layer in indices]
+    if num_layers <= 0:
+        return tuple(dict.fromkeys(raw))
+    if not raw or max(raw) < num_layers:
+        return tuple(dict.fromkeys(layer for layer in raw if layer >= 0))
+    if stage_counts is not None:
+        start = sum(int(count) for count in list(stage_counts)[:int(pp_rank)])
+    else:
+        start = int(pp_rank) * num_layers
+    local = [layer - start for layer in raw if start <= layer < start + num_layers]
+    return tuple(dict.fromkeys(local))
+
+
 def stage_release_layout(cache_config: Any, model_config: Any, pp_rank: int) -> Tuple[Tuple[int, ...], int]:
     """Mamba layers and layer count for one PP stage.
 
@@ -818,18 +855,17 @@ def stage_release_layout(cache_config: Any, model_config: Any, pp_rank: int) -> 
     layer count so layerwise event tokens are posted.
     """
     mamba = getattr(cache_config, "mamba", None)
+    stage_counts = getattr(model_config, "pp_stage_num_layers", None)
+    num_layers = _stage_layer_count(model_config, pp_rank)
     if mamba is not None and getattr(mamba, "has_pp_stage_layout", False):
         groups = mamba.pp_stage_layer_groups(int(pp_rank))
-        layers: List[int] = []
+        raw: List[int] = []
         for group in groups:
-            layers.extend(int(layer) for layer in (getattr(group, "layer_indices", ()) or ()))
-        stage_layers = getattr(model_config, "pp_stage_num_layers", None)
-        if stage_layers is not None:
-            num_layers = int(stage_layers[int(pp_rank)])
-        elif layers:
-            num_layers = max(layers) + 1
-        else:
-            num_layers = 0
-        return tuple(dict.fromkeys(layers)), num_layers
+            raw.extend(int(layer) for layer in (getattr(group, "layer_indices", ()) or ()))
+        if num_layers <= 0 and raw:
+            num_layers = max(raw) + 1
+        return localize_stage_layers(raw, pp_rank, num_layers, stage_counts), num_layers
     layers_all = mamba_layer_indices(cache_config)
-    return layers_all, resolved_num_layers(model_config, cache_config, layers_all)
+    if num_layers <= 0:
+        num_layers = resolved_num_layers(model_config, cache_config, layers_all)
+    return localize_stage_layers(layers_all, pp_rank, num_layers, stage_counts), num_layers

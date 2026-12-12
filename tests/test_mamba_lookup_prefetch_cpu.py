@@ -752,6 +752,42 @@ class GateAndPPTests(unittest.TestCase):
             if task.graph is not None
             for op in task.graph._op_map.values()))
 
+    def test_finished_prefetch_releases_layerwise_ops_for_local_layers(self):
+        TransferType = ENV["TransferType"]
+        flag = ENV["GLOBAL_CONFIG_FROM_ENV"]
+        previous = flag.enable_layerwise_transfer
+        flag.enable_layerwise_transfer = True
+        try:
+            engine, parent, _ops, submitted = self._held_prefetch_engine(
+                "wait_complete", None)
+            engine.model_config.num_layers = 4
+            engine.model_config.pp_stage_num_layers = (4,)
+            engine.cache_config.mamba = types.SimpleNamespace(
+                enabled=True, has_pp_stage_layout=True,
+                pp_stage_layer_groups=lambda rank: [
+                    types.SimpleNamespace(layer_indices=[3])],
+                layer_groups=[])
+            engine.cache_config.enable_mamba_layerwise_h2d_release = True
+            parent._mamba_prefetch_reads_done = True
+            engine.launch_pp_stage_load(
+                5, pp_rank=0, slot_mapping=np.arange(2, dtype=np.int64),
+                mamba_slot_mapping=np.array([1], dtype=np.int64),
+                layerwise_transfer=True, counter_id=2)
+        finally:
+            flag.enable_layerwise_transfer = previous
+        self.assertGreaterEqual(len(submitted), 4)
+        layer_ops = []
+        for graph in submitted:
+            for op in graph._op_map.values():
+                self.assertEqual(op.transfer_type, TransferType.LAYERWISE)
+                layer_ops.append(op)
+        by_layer = {op.layer_id: op for op in layer_ops}
+        self.assertEqual(set(by_layer), {0, 1, 2, 3})
+        self.assertEqual(by_layer[0].mamba_src_block_ids_h2d.size, 0)
+        self.assertGreater(by_layer[3].mamba_src_block_ids_h2d.size, 0)
+        self.assertEqual(by_layer[3].counter_id, 2)
+        self.assertEqual(by_layer[0].counter_id, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

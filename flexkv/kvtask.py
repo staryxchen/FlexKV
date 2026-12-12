@@ -851,7 +851,11 @@ class KVTaskManager:
             if completed_op.is_graph_completed():
                 # Host prefetch finishing must not complete the GET. Launch
                 # still has to rebuild the H2D for the committed prefix.
+                # Record that the reads are done even when this completion
+                # arrives before PP launch has armed the release gate.
                 if getattr(task, "mamba_prefetch_hold", False):
+                    task._mamba_prefetch_reads_done = True
+                    self._open_prefetch_release_keys(task)
                     continue
                 # _mark_completed runs deferred commit first, then (for
                 # prefetch) finalizes return_mask from the Full REMOTE2H
@@ -2445,6 +2449,12 @@ class KVTaskEngine(KVTaskManager):
             pp_rank=int(pp_rank),
             dp_client_id=int(dp_client_id),
         )
+        flexkv_logger.info(
+            "[FlexKV-Mamba] mamba_layer_release pp_rank=%s num_layers=%s "
+            "mamba_layers=%s waves=%s layerwise=%s keys=%s",
+            int(pp_rank), int(num_layers), list(mamba_layers), len(waves),
+            bool(layerwise), list(staging_keys),
+        )
         info = {
             "task": child_task,
             "pending": set(),
@@ -2489,6 +2499,14 @@ class KVTaskEngine(KVTaskManager):
             graphs.append(wave.graph)
         if not graphs:
             return
+        flexkv_logger.info(
+            "[FlexKV-Mamba] mamba_restore_h2d_submit waves=%s types=%s layers=%s",
+            len(graphs),
+            [next(iter(graph._op_map.values())).transfer_type.name
+             for graph in graphs if graph._op_map],
+            [getattr(next(iter(graph._op_map.values())), "layer_id", None)
+             for graph in graphs if graph._op_map],
+        )
         try:
             for transfer_handle in self.transfer_handles:
                 transfer_handle.submit_batch(graphs)
@@ -2652,6 +2670,7 @@ class KVTaskEngine(KVTaskManager):
             parent._pp_release_children = {}
         session = parent.mamba_prefetch_session
         wrapped = {}
+        reads_done = bool(getattr(parent, "_mamba_prefetch_reads_done", False))
         for op_id, op in list(parent.graph._op_map.items()):
             if op.transfer_type not in (TransferType.DISK2H, TransferType.REMOTE2H):
                 continue
@@ -2662,15 +2681,39 @@ class KVTaskEngine(KVTaskManager):
                 or op.mooncake_store_swa_block_hashes is not None)
             wrapped[op_id] = self._pp_release_op_callback(
                 parent, key, parent.op_callback_dict.get(op_id), expects_bitmap=expects)
-            if session.submitted and op_id not in session.outstanding:
+            already_finished = reads_done or (
+                session.submitted and op_id not in session.outstanding)
+            if already_finished:
                 failed = False
-                if key == "state":
+                if not reads_done and key == "state":
                     failed = not session.progress.state_ready
-                elif session.progress.failed and session.progress.staged_full_blocks <= 0:
+                elif (not reads_done and session.progress.failed
+                        and session.progress.staged_full_blocks <= 0):
                     failed = True
                 ready, failed_waves = parent._pp_release_gate.complete_key(key, failed=failed)
                 self._account_pp_release(parent, ready, failed_waves)
         parent.op_callback_dict.update(wrapped)
+
+    def _open_prefetch_release_keys(self, parent) -> None:
+        """Release H2D for reads that already finished.
+
+        The transfer completion can arrive before PP launch chains the
+        callbacks. The gate then has to learn about those reads from the
+        graph-completion flag, or the layer eventfd never gets its token.
+        """
+        gate = getattr(parent, "_pp_release_gate", None)
+        if gate is None:
+            return
+        ready_all = []
+        failed_all = []
+        for key in list(getattr(parent, "_pp_release_keys", ())):
+            if key in gate.completed or key in gate.failed:
+                continue
+            ready, failed = gate.complete_key(key, failed=False)
+            ready_all.extend(ready)
+            failed_all.extend(failed)
+        if ready_all or failed_all:
+            self._account_pp_release(parent, ready_all, failed_all)
 
     def _mamba_prefetch_h2d_graph(self, parent, pp_rank, slot_mapping, mamba_slot_mapping,
                                   layerwise_transfer=False):
