@@ -1208,9 +1208,12 @@ class TransferEngine:
 
         while self._running:
             try:
-                # Complete blocking with NO TIMEOUT for zero latency!
-                # Shutdown via pipe signal instead of timeout
-                events = sel.select(timeout=None)
+                # A short timeout retries a missed finished-op wakeup. The
+                # worker can log a completed DISK2H and queue it after select
+                # has already consumed the pipe byte.
+                events = list(sel.select(timeout=0.05))
+                if not any(key.data == "finished_op" for key, _mask in events):
+                    events.append((type("_Wake", (), {"data": "finished_op"})(), 0))
 
                 new_graphs_num = 0
                 finished_ops: List[TransferOp] = []

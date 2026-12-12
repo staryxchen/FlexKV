@@ -1331,12 +1331,13 @@ class TransferManagerInterProcessHandle(TransferManagerHandleBase):
             while not should_exit:
                 try:
                     # Event-driven: wait for command OR finished_ops.
+                    # A short timeout covers a missed queue wakeup: multiprocessing
+                    # .Queue can deliver the item after select already consumed
+                    # the pipe byte, and empty() is not a reliable check.
                     # Graceful exit via {'type': 'shutdown'} command (or SIGTERM→SystemExit).
-                    events = sel.select(timeout=None)
+                    events = sel.select(timeout=0.05)
 
                     # Process all events
-                    has_finished_ops = False
-
                     for key, mask in events:
                         if key.data == "command":
                             # New command available
@@ -1372,24 +1373,25 @@ class TransferManagerInterProcessHandle(TransferManagerHandleBase):
                             nvtx.end_range(inner_range)
 
                         elif key.data == "finished_ops":
-                            # Selector reports finished_ops queue has data
-                            has_finished_ops = True
+                            # Drained below. The flag alone is not enough:
+                            # the item can land after this event is consumed.
+                            pass
 
                         elif key.data == "gpu_control":
                             # ZeroMQ exposes an edge-triggered FD, so one event
                             # must consume every request that is already queued.
                             transfer_manager.drain_gpu_control_requests()
 
-                    # Only collect finished_ops if selector reported data available
-                    if has_finished_ops and not should_exit:
+                    # Always drain. select can miss the queue, and empty() can
+                    # be true while a just-finished op is still with the feeder.
+                    if not should_exit:
                         inner_range = nvtx.start_range(
                             message="TransferManagerInter.process_worker.results", color="red"
                         )
                         try:
-                            # Directly get from completed_queue without timeout to avoid poll
                             finished_ops = []
                             completed_queue = transfer_manager.transfer_engine.completed_queue
-                            while not completed_queue.empty():
+                            while True:
                                 try:
                                     finished_ops.append(completed_queue.get_nowait())
                                 except queue.Empty:
