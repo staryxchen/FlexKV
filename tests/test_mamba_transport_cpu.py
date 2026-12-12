@@ -86,6 +86,11 @@ def load(relative, env, names=None):
 
 def environment():
     module = types.ModuleType("_mamba_transport_spec")
+    # l3 protocol tests call this again after the transport module has already
+    # registered its classes.  Replacing sys.modules would make pickle look up
+    # a different WorkerTransferOp than the one those tests still hold.
+    if module.__name__ in sys.modules:
+        module.__name__ = "_mamba_transport_spec_secondary"
     sys.modules[module.__name__] = module
     env = module.__dict__
     env.update({k: v for k, v in globals().items() if not k.startswith("__")})
@@ -112,6 +117,7 @@ def environment():
     load("flexkv/common/config.py", env, {
         "LayerGroupSpec", "LayerMemberMap", "build_layer_member_map", "is_multi_group",
         "ModelConfig", "MambaPoolConfig", "CacheConfig", "configure_mamba_pool",
+        "apply_mamba_transfer_knobs", "parse_mamba_knob_env", "_mamba_knob_env",
         "block_size_in_bytes_for_cache", "recompute_cache_block_counts"})
     load("flexkv/common/pool.py", env, {"PoolId", "PoolEndpoint"})
     load("flexkv/common/transfer.py", env)
@@ -233,7 +239,9 @@ class MambaUserConfigTests(unittest.TestCase):
         env["flexkv_logger"] = MagicMock()
         load("flexkv/common/config.py", env, {"UserConfig", "load_user_config_from_file",
             "_apply_mamba_checkpoint_env_overrides",
-            "parse_path_list", "convert_to_block_num", "update_default_config_from_user_config"})
+            "parse_path_list", "convert_to_block_num", "update_default_config_from_user_config",
+            "mamba_config_from_user_dict", "apply_mamba_transfer_knobs",
+            "parse_mamba_knob_env", "_mamba_knob_env", "MambaPoolConfig"})
         m, c, groups = model_and_cache()
         rank = types.SimpleNamespace(model_config=m, pp_rank=0, num_layers_per_pp_stage=4)
         with tempfile.NamedTemporaryFile(mode="w", suffix=".json") as config_file:

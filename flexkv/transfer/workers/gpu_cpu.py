@@ -41,6 +41,11 @@ from flexkv.transfer.region_batch import (
     rank_share_mode,
     region_batch_available,
 )
+from flexkv.transfer.mamba_layout import (
+    batch_roles_for_requests,
+    compile_mamba_slot_layout,
+    plan_mamba_layer_launches,
+)
 from flexkv.transfer.template import compile_gpu_regions, compile_host_regions
 from flexkv.transfer.worker_op import (
     DEFERRED_COMPLETION,
@@ -158,6 +163,9 @@ class _Pool:
     # reports it and used to derive it by walking ``thread_groups`` -- which is
     # empty whenever the region batch serves the transfer.
     chunk_layer_bytes: int = 0
+    # Irregular layer packing cannot be addressed as base+local*stride.
+    # Copies go through the fused per-layer kernel instead.
+    mamba_fused_only: bool = False
     # Kept alive for the worker's lifetime: the C++ side stores only raw
     # data_ptr()s, so dropping these would release the CUDA IPC mapping and
     # leave those pointers dangling.
@@ -225,6 +233,10 @@ class GPUCPUTransferWorker(TransferWorkerBase):
                  mamba_layer_groups: Optional[List[LayerGroupSpec]] = None,
                  mamba_gpu_blocks_per_group: Optional[List[List[List[TensorSharedHandle]]]] = None,
                  mamba_gpu_layouts_per_group: Optional[List[List[KVCacheLayout]]] = None,
+                 mamba_layer_contiguous_slots: bool = False,
+                 mamba_batched_layer_kernel: bool = False,
+                 mamba_index_off_copy_stream: bool = False,
+                 mamba_slot_layout: Optional[Any] = None,
                  # ---- per-layer completion, as a contract rather than a class -
                  # ``completion=PER_LAYER`` makes this worker also serve
                  # TransferType.LAYERWISE: same pools, same regions, same
@@ -321,6 +333,10 @@ class GPUCPUTransferWorker(TransferWorkerBase):
         # for a build whose extension predates RegionBatchGroup.
         self.region_batch = None
         self._rank_share_mode = None
+        self._mamba_layer_contiguous_slots = bool(mamba_layer_contiguous_slots)
+        self._mamba_batched_layer_kernel = bool(mamba_batched_layer_kernel)
+        self._mamba_index_off_copy_stream = bool(mamba_index_off_copy_stream)
+        self._mamba_layout = mamba_slot_layout
 
         # Pools this worker serves, keyed by the id an op names. Ordered by
         # PoolId, because that order fixes the region indices below and those
@@ -397,12 +413,36 @@ class GPUCPUTransferWorker(TransferWorkerBase):
             mamba_cpu_tensor = materialize_worker_tensor(mamba_cpu_blocks)
             self._register_host_tensor(mamba_cpu_tensor, "tp_mamba_cpu_pool")
             self.mamba_cpu_tensor = mamba_cpu_tensor
-            self._pools[PoolId.MAMBA] = self._init_tp_multi_group(
+            if (self._mamba_layer_contiguous_slots and self._mamba_layout is None):
+                # Non-PP workers can derive the map from the groups they own.
+                # A PP stage must be handed the global-offset layout by the
+                # engine; compiling stage-local groups here would restart at 0.
+                self._mamba_layout = compile_mamba_slot_layout(
+                    mamba_layer_groups,
+                    tp_size=self.tp_group_size,
+                    layer_contiguous=True,
+                )
+            host_regions = mamba_stage_host_regions
+            fused_only = (
+                self._mamba_layout is not None
+                and not self._mamba_layout.stride_uniform
+            )
+            if self._mamba_layout is not None and self._mamba_layout.stride_uniform:
+                if host_regions is None:
+                    host_regions = self._mamba_layout.host_regions
+            elif fused_only:
+                # Legacy stride regions would describe the old group-major
+                # order.  Keep them out of the copy path; GPU pointers are
+                # still registered from the tensors below.
+                host_regions = None
+            mamba_pool = self._init_tp_multi_group(
                 mamba_gpu_blocks_per_group, mamba_gpu_layouts_per_group,
                 mamba_cpu_kv_layout, mamba_layer_groups, pool_id=PoolId.MAMBA,
                 cpu_tensor=mamba_cpu_tensor, dtype=torch.uint8,
-                host_regions_override=mamba_stage_host_regions,
+                host_regions_override=host_regions,
             )
+            mamba_pool.mamba_fused_only = fused_only
+            self._pools[PoolId.MAMBA] = mamba_pool
 
         self._build_region_batch(cpu_kv_layout)
 
@@ -667,6 +707,7 @@ class GPUCPUTransferWorker(TransferWorkerBase):
                 num_kv_heads=self.num_kv_heads,
                 ce_gather_threads=GLOBAL_CONFIG_FROM_ENV.ce_gather_threads,
                 ce_gather_nt=GLOBAL_CONFIG_FROM_ENV.ce_gather_nt,
+                index_off_copy_stream=self._mamba_index_off_copy_stream,
             )
         except Exception as e:  # noqa: BLE001 - fall back, do not fail init
             flexkv_logger.warning(
@@ -1056,6 +1097,7 @@ class GPUCPUTransferWorker(TransferWorkerBase):
                     # addressing mode for the whole block, and the block is laid out
                     # per rank whatever a single group's head count happens to be.
                     num_kv_heads,
+                    index_off_copy_stream=self._mamba_index_off_copy_stream,
                 )
                 return {
                     'tp_thread_group': tp_thread_group,
@@ -1316,6 +1358,27 @@ class GPUCPUTransferWorker(TransferWorkerBase):
         # the data has landed.
         launch_sync = not self._use_async_launch
 
+        if pool.pool_id is PoolId.MAMBA and pool.mamba_fused_only:
+            # Group-major strides do not describe this slot.  One kernel per
+            # original layer, every slot in the batch, explicit byte offsets.
+            if not self._mamba_batched_layer_kernel or self._mamba_layout is None:
+                raise RuntimeError(
+                    "irregular layer-packed Mamba slots require "
+                    "mamba.batched_layer_kernel"
+                )
+            if self.region_batch is None:
+                raise RuntimeError(
+                    "irregular layer-packed Mamba transfer requires RegionBatchGroup"
+                )
+            self._submit_fused_mamba_slot(
+                gpu_block_id_list,
+                cpu_block_id_list,
+                transfer_type == TransferType.H2D,
+                transfer_num_cta,
+                launch_sync,
+            )
+            return
+
         if self._use_region_batch():
             # Every region in one fan-out: each rank walks the request list on
             # its own stream, so region N+1's launch overlaps region N's copy
@@ -1450,9 +1513,94 @@ class GPUCPUTransferWorker(TransferWorkerBase):
                 requests.append(req)
                 pool_of.append(pool_id)
 
+        if (self._mamba_batched_layer_kernel and self._mamba_layout is not None
+                and any(pool_id is PoolId.MAMBA for pool_id in pool_of)):
+            self._annotate_mamba_batch(requests, pool_of)
+
         compiled = LayerwiseRequests(requests, pool_of, empty_layers)
         self._request_cache[active_pools] = compiled
         return compiled
+
+    def _annotate_mamba_batch(self, requests, pool_of) -> None:
+        """One fused kernel per original layer; later Mamba members are covered."""
+        if self._mamba_layout is None:
+            raise RuntimeError("batched Mamba kernel requires a slot layout")
+        roles = batch_roles_for_requests(
+            ["MAMBA" if pool_id is PoolId.MAMBA else pool_id.name
+             for pool_id in pool_of],
+            [int(getattr(req, "milestone_layer", -1)) for req in requests],
+            self._mamba_layout,
+        )
+        mamba_pool = self._pools[PoolId.MAMBA]
+        host_base = int(self.mamba_cpu_tensor.data_ptr())
+        for req, role in zip(requests, roles, strict=True):
+            if role.role == "other":
+                continue
+            req.mamba_batch_leader = role.role == "leader"
+            req.mamba_batch_covered = role.role == "covered"
+            if role.role != "leader":
+                continue
+            req.mamba_host_base = host_base
+            req.mamba_host_layer_offset = int(role.host_offset)
+            req.mamba_slot_stride = int(self._mamba_layout.slot_stride)
+            req.mamba_member_region = [
+                int(mamba_pool.region_indices[group])
+                for group in role.member_group_indices
+            ]
+            req.mamba_member_local_layer = [int(v) for v in role.member_local_layers]
+            req.mamba_member_offset = [int(v) for v in role.member_offsets_in_layer]
+            req.mamba_member_bytes = [int(v) for v in role.member_nbytes]
+
+    def _submit_fused_mamba_slot(
+        self,
+        gpu_block_ids: torch.Tensor,
+        cpu_block_ids: torch.Tensor,
+        is_host_to_device: bool,
+        transfer_num_cta: int,
+        launch_sync: bool,
+    ) -> None:
+        """Whole-slot copy of an irregular layout: one kernel per original layer."""
+        from flexkv.c_ext import RegionRequest
+
+        if self._mamba_layout is None or self.region_batch is None:
+            raise RuntimeError("fused Mamba slot copy is not available on this worker")
+        mamba_pool = self._pools[PoolId.MAMBA]
+        host_base = int(self.mamba_cpu_tensor.data_ptr())
+        requests = []
+        for launch in plan_mamba_layer_launches(
+            self._mamba_layout,
+            batched=True,
+            index_off_copy_stream=self._mamba_index_off_copy_stream,
+        ):
+            req = RegionRequest()
+            req.region_index = int(
+                mamba_pool.region_indices[launch.members[0].group_index]
+            )
+            req.gpu_block_id_tensor = gpu_block_ids
+            req.cpu_block_id_tensor = cpu_block_ids
+            req.layer_id = 0
+            req.layer_granularity = 1
+            req.is_host_to_device = is_host_to_device
+            req.transfer_num_cta = transfer_num_cta
+            req.mamba_batch_leader = True
+            req.mamba_host_base = host_base
+            req.mamba_host_layer_offset = int(launch.host_offset)
+            req.mamba_slot_stride = int(launch.slot_stride)
+            req.mamba_member_region = [
+                int(mamba_pool.region_indices[member.group_index])
+                for member in launch.members
+            ]
+            req.mamba_member_local_layer = [
+                int(member.local_layer) for member in launch.members
+            ]
+            req.mamba_member_offset = [
+                int(member.offset_in_layer) for member in launch.members
+            ]
+            req.mamba_member_bytes = [int(member.nbytes) for member in launch.members]
+            requests.append(req)
+        self.region_batch.submit(requests, launch_sync)
+        if self._use_async_launch:
+            self.region_batch.wait_all_streams()
 
     def _layerwise_transfer_impl(
         self,

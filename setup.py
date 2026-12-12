@@ -313,6 +313,7 @@ cpp_sources = [
     "csrc/ce_trace.cpp",
     "csrc/transfer.cu",  # Skip CUDA file for now
     "csrc/ce_transfer.cu",
+    "csrc/mamba_layer_batch.cu",
     "csrc/hash.cpp",
     "csrc/tp_transfer_thread_group.cpp",
     "csrc/device_thread_pool.cpp",
@@ -339,6 +340,7 @@ hpp_sources = [
     "csrc/radix_tree.h",
     "csrc/eviction_strategy.h",
     "csrc/ce_transfer.h",
+    "csrc/mamba_layer_batch.cuh",
     "csrc/monitoring/metrics_manager.h",  # Monitoring support
 ]
 

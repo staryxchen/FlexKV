@@ -56,6 +56,12 @@ def build_layout_fingerprint(model_config: Any, cache_config: Any = None) -> str
                     for g in mlgs
                 )
             )
+            # Only the on-state is part of the fingerprint.  The default
+            # group-major snapshot must keep the historical key so existing
+            # L3 objects still hit.  Layer packing changes byte order inside
+            # the slot, so it must not share that key.
+            if getattr(mcfg, "layer_contiguous_slots", False):
+                parts.append("mpack=layer")
     return hashlib.sha1("|".join(parts).encode("utf-8")).hexdigest()[:12]
 
 

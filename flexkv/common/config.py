@@ -793,6 +793,17 @@ class MambaPoolConfig:
     checkpoint_policy: str = "dense"
     # None selects 1 under sparse and unlimited under dense. -1 is unlimited.
     max_states_per_path: Optional[int] = None
+    # Opt #3, default off so a run without these flags keeps the group-major
+    # snapshot and the historical per-group copies.  Env vars override yaml
+    # when they are set; see apply_mamba_transfer_knobs.
+    # Slot stays one contiguous snapshot.  Inside it, each stage-local layer's
+    # members are packed into one byte span.
+    layer_contiguous_slots: bool = False
+    # One kernel for a batch of slots of the same layer.  Requires the
+    # contiguous span above; irregular groups cannot use the legacy stride.
+    batched_layer_kernel: bool = False
+    # Block-id / member-table H2D leaves the data copy stream.
+    index_off_copy_stream: bool = False
     # Preserve auto (zero) requests and the block_num REMOTE byte budget across
     # registration/recompute; resolved capacities must not become new inputs.
     _requested_slots: Optional[Tuple[int, int, int]] = field(default=None, init=False, repr=False)
@@ -819,6 +830,13 @@ class MambaPoolConfig:
                 or self.max_states_per_path < -1):
             raise ValueError(
                 "mamba.max_states_per_path must be -1 or a positive integer")
+        for name in ("layer_contiguous_slots", "batched_layer_kernel",
+                     "index_off_copy_stream"):
+            value = getattr(self, name)
+            if type(value) is int and value in (0, 1):
+                setattr(self, name, bool(value))
+            elif type(value) is not bool:
+                raise ValueError(f"mamba.{name} must be a bool")
 
     @property
     def has_pp_stage_layout(self) -> bool:
@@ -1438,6 +1456,55 @@ def block_size_in_bytes_for_cache(
     return rank_info.token_size_in_bytes_per_pp_stage * cache_config.tokens_per_block
 
 
+def _mamba_knob_env():
+    # Kept inside a function so AST loaders that exec selected defs still see it.
+    return (
+        ("FLEXKV_MAMBA_LAYER_CONTIGUOUS_SLOTS", "layer_contiguous_slots"),
+        ("FLEXKV_MAMBA_BATCHED_LAYER_KERNEL", "batched_layer_kernel"),
+        ("FLEXKV_MAMBA_INDEX_OFF_COPY_STREAM", "index_off_copy_stream"),
+    )
+
+
+def parse_mamba_knob_env(name: str) -> Optional[bool]:
+    """Env override for one Mamba transfer knob.
+
+    Unset or empty means "do not override" (yaml / dataclass default stands).
+    A set value replaces the yaml value.
+    """
+    raw = os.environ.get(name)
+    if raw is None or raw.strip() == "":
+        return None
+    token = raw.strip().lower()
+    if token in ("1", "true", "yes", "on"):
+        return True
+    if token in ("0", "false", "no", "off"):
+        return False
+    raise ValueError(
+        f"{name} must be 0/1/true/false/yes/no/on/off, got {raw!r}"
+    )
+
+
+def apply_mamba_transfer_knobs(cfg: MambaPoolConfig) -> None:
+    """Apply env overrides, then reject a batched kernel without layer packing."""
+    for env_name, attr in _mamba_knob_env():
+        value = parse_mamba_knob_env(env_name)
+        if value is not None:
+            setattr(cfg, attr, value)
+    cfg.__post_init__()
+    if cfg.batched_layer_kernel and not cfg.layer_contiguous_slots:
+        raise ValueError(
+            "mamba.batched_layer_kernel requires mamba.layer_contiguous_slots "
+            "(one kernel per layer needs a contiguous per-layer host span)"
+        )
+
+
+def mamba_config_from_user_dict(mapping: Optional[dict]) -> MambaPoolConfig:
+    """Build a Mamba pool config from a yaml/json mapping, then apply env."""
+    cfg = MambaPoolConfig(**(mapping or {}))
+    apply_mamba_transfer_knobs(cfg)
+    return cfg
+
+
 def configure_mamba_pool(
     model_config: ModelConfig,
     cache_config: CacheConfig,
@@ -1574,13 +1641,34 @@ def configure_mamba_pool(
         raise ValueError("mamba.num_remote_slots requires enable_remote")
 
     cfg.enabled = True
+    apply_mamba_transfer_knobs(cfg)
+    stage_counts = counts_tuple if counts_tuple is not None else cfg.pp_stage_group_counts
+    if cfg.layer_contiguous_slots:
+        from flexkv.transfer.mamba_layout import compile_mamba_slot_layout
+        packed = compile_mamba_slot_layout(
+            layer_groups,
+            tp_size=model_config.tp_size,
+            layer_contiguous=True,
+            stage_group_counts=stage_counts,
+        )
+        if packed.rank_bytes * model_config.tp_size != snapshot_bytes:
+            raise RuntimeError(
+                "layer-packed Mamba slot size drifted from snapshot_bytes "
+                f"({packed.rank_bytes * model_config.tp_size} != {snapshot_bytes})"
+            )
+        if not packed.stride_uniform and not cfg.batched_layer_kernel:
+            raise ValueError(
+                "Mamba groups do not share a constant per-layer stride under "
+                "layer-contiguous packing; set mamba.batched_layer_kernel so "
+                "each original layer is copied by one explicit-offset kernel"
+            )
     cfg._requested_slots = requested
     cfg._remote_budget_bytes = remote_budget
     cfg.num_cpu_slots, cfg.num_ssd_slots, cfg.num_remote_slots = slots, ssd_slots, remote_slots
     cfg.snapshot_bytes = snapshot_bytes
     cfg.layer_groups = layer_groups
-    if counts_tuple is not None:
-        cfg.pp_stage_group_counts = counts_tuple
+    if stage_counts is not None:
+        cfg.pp_stage_group_counts = tuple(stage_counts)
     cache_config.mamba = cfg
     cache_config.enable_mamba_transfer = True
     cache_config.num_cpu_blocks = full_blocks
@@ -1684,7 +1772,7 @@ def update_default_config_from_user_config(rank_info: RankInfo,
     cache_config.mamba_prefetch_min_load_tokens = user_config.mamba_prefetch_min_load_tokens
     cache_config.enable_mamba_layerwise_h2d_release = user_config.enable_mamba_layerwise_h2d_release
     if user_config.mamba is not None:
-        cache_config.mamba = MambaPoolConfig(**user_config.mamba)
+        cache_config.mamba = mamba_config_from_user_dict(user_config.mamba)
     if user_config.swa_multi_group == 0:
         cache_config.swa = None
         cache_config.enable_swa_transfer = False

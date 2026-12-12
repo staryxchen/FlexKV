@@ -5,6 +5,7 @@
 #include "region_batch.h"
 
 #include "logging.h"
+#include "mamba_layer_batch.cuh"
 #include <algorithm>
 #include <c10/cuda/CUDAFunctions.h>
 #include <c10/cuda/CUDAGuard.h>
@@ -367,6 +368,95 @@ RegionBatchGroup::prepare(const std::vector<RegionRequest> &requests_in,
   return scratch;
 }
 
+void RegionBatchGroup::launch_one(const RegionRequest &req, int rank,
+                                  cudaStream_t stream) {
+  if (req.mamba_batch_covered) {
+    return;
+  }
+  if (!rank_participates(req, rank)) {
+    return;
+  }
+  if (req.mamba_batch_leader) {
+    const size_t n = req.mamba_member_region.size();
+    if (n == 0 || req.mamba_member_local_layer.size() != n ||
+        req.mamba_member_offset.size() != n ||
+        req.mamba_member_bytes.size() != n) {
+      throw std::invalid_argument(
+          "mamba batch leader member tables differ in length");
+    }
+    if (req.mamba_host_base == 0 || req.mamba_slot_stride <= 0) {
+      throw std::invalid_argument("mamba batch leader is missing its host slot");
+    }
+    MambaBatchArgs batch;
+    batch.cpu_slot_ids =
+        static_cast<const int64_t *>(req.cpu_block_id_tensor.data_ptr());
+    batch.gpu_slot_ids =
+        static_cast<const int64_t *>(req.gpu_block_id_tensor.data_ptr());
+    batch.num_slots = static_cast<int>(req.gpu_block_id_tensor.numel());
+    batch.host_base = reinterpret_cast<char *>(req.mamba_host_base);
+    batch.host_layer_offset = req.mamba_host_layer_offset;
+    batch.slot_stride = req.mamba_slot_stride;
+    batch.is_host_to_device = req.is_host_to_device;
+    batch.index_off_copy_stream = ce_config_.index_off_copy_stream;
+    batch.transfer_num_cta = req.transfer_num_cta;
+    batch.members.reserve(n);
+    const RegionDesc *stride_desc = nullptr;
+    for (size_t i = 0; i < n; ++i) {
+      const int region_index = req.mamba_member_region[i];
+      const int local_layer = req.mamba_member_local_layer[i];
+      if (region_index < 0 || region_index >= num_regions()) {
+        throw std::out_of_range("mamba batch member region_index out of range");
+      }
+      const RegionState &st = regions_[region_index];
+      if (local_layer < 0 || local_layer >= st.desc.num_layers) {
+        throw std::out_of_range("mamba batch member local_layer out of range");
+      }
+      if (stride_desc == nullptr) {
+        stride_desc = &st.desc;
+      } else if (st.desc.cpu_tp_stride_in_bytes !=
+                     stride_desc->cpu_tp_stride_in_bytes ||
+                 st.desc.num_kv_heads != stride_desc->num_kv_heads) {
+        throw std::invalid_argument(
+            "mamba batch members disagree on the per-rank host stride");
+      }
+      int64_t *base = nullptr;
+      switch (st.tensor_kind) {
+      case BackendType::VLLM:
+        base = ptr_at<BackendType::VLLM>(st.handlers[rank], local_layer, 0, 0);
+        break;
+      case BackendType::TRTLLM:
+        base = ptr_at<BackendType::TRTLLM>(st.handlers[rank], local_layer, 0, 0);
+        break;
+      case BackendType::SGLANG:
+        base = ptr_at<BackendType::SGLANG>(st.handlers[rank], local_layer, 0, 0);
+        break;
+      }
+      if (base == nullptr) {
+        throw std::runtime_error("mamba batch member has a null GPU base");
+      }
+      MambaBatchMember member;
+      member.offset_in_layer = req.mamba_member_offset[i];
+      member.nbytes = req.mamba_member_bytes[i];
+      member.gpu_base = reinterpret_cast<uint64_t>(base);
+      member.gpu_block_stride = st.desc.gpu_block_strides_in_bytes[rank];
+      batch.members.push_back(member);
+    }
+    if (stride_desc != nullptr && stride_desc->num_kv_heads > 1) {
+      batch.rank_byte_offset =
+          static_cast<int64_t>(rank) * stride_desc->cpu_tp_stride_in_bytes;
+    }
+    launch_mamba_layer_batch(batch, stream);
+    return;
+  }
+  RegionTransferArgs args = build_args(req, rank);
+  launch_region(req.backend, req.use_ce_transfer, args, stream, ce_config_);
+  const cudaError_t err = cudaGetLastError();
+  if (err != cudaSuccess) {
+    throw std::runtime_error("region '" + regions_[req.region_index].desc.name +
+                             "': " + cudaGetErrorString(err));
+  }
+}
+
 void RegionBatchGroup::submit(const std::vector<RegionRequest> &requests_in,
                               bool sync) {
   if (requests_in.empty()) {
@@ -381,18 +471,7 @@ void RegionBatchGroup::submit(const std::vector<RegionRequest> &requests_in,
   pool_->run_on_all(
       [&](int rank) {
         for (const RegionRequest &req : *requests) {
-          if (!rank_participates(req, rank)) {
-            continue;
-          }
-          RegionTransferArgs args = build_args(req, rank);
-          launch_region(req.backend, req.use_ce_transfer, args,
-                        pool_->stream(rank), ce_config_);
-          cudaError_t err = cudaGetLastError();
-          if (err != cudaSuccess) {
-            throw std::runtime_error(
-                "region '" + regions_[req.region_index].desc.name +
-                "': " + cudaGetErrorString(err));
-          }
+          launch_one(req, rank, pool_->stream(rank));
         }
       },
       "submit_region_batch");
@@ -470,18 +549,7 @@ void RegionBatchGroup::launch_layerwise(
           if (layer >= 0) {
             open_layer = layer;
           }
-          if (!rank_participates(req, rank)) {
-            continue;
-          }
-          RegionTransferArgs args = build_args(req, rank);
-          launch_region(req.backend, req.use_ce_transfer, args,
-                        pool_->stream(rank), ce_config_);
-          cudaError_t err = cudaGetLastError();
-          if (err != cudaSuccess) {
-            throw std::runtime_error(
-                "region '" + regions_[req.region_index].desc.name +
-                "': " + cudaGetErrorString(err));
-          }
+          launch_one(req, rank, pool_->stream(rank));
         }
         if (open_layer >= 0) {
           notifier_.record(open_layer, rank, pool_->stream(rank));

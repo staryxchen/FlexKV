@@ -32,6 +32,48 @@
 
 namespace flexkv {
 
+namespace {
+
+struct IndexStreamState {
+  cudaStream_t stream = nullptr;
+  cudaEvent_t events[2] = {nullptr, nullptr};
+  bool ready = false;
+};
+
+IndexStreamState &index_stream_state() {
+  // One state per CPU thread.  Each transfer thread is pinned to one device,
+  // and the CE gather paths cudaStreamSynchronize the data stream before
+  // returning, so re-recording these two events on the next call is safe.
+  thread_local IndexStreamState state;
+  if (!state.ready) {
+    cudaStreamCreateWithFlags(&state.stream, cudaStreamNonBlocking);
+    cudaEventCreateWithFlags(&state.events[0], cudaEventDisableTiming);
+    cudaEventCreateWithFlags(&state.events[1], cudaEventDisableTiming);
+    state.ready = true;
+  }
+  return state;
+}
+
+} // namespace
+
+void copy_index_h2d(void *dst, const void *src, size_t bytes, cudaStream_t data,
+                    bool off_copy_stream, int slot) {
+  if (bytes == 0 || dst == nullptr) {
+    return;
+  }
+  if (!off_copy_stream) {
+    cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, data);
+    return;
+  }
+  if (slot < 0 || slot > 1) {
+    slot = 0;
+  }
+  IndexStreamState &state = index_stream_state();
+  cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, state.stream);
+  cudaEventRecord(state.events[slot], state.stream);
+  cudaStreamWaitEvent(data, state.events[slot], 0);
+}
+
 // ---- Segment computation ----
 
 CEAnalysis analyze_ce_transfer(
@@ -884,15 +926,15 @@ void ce_transfer_gather_scatter(
   if (need_gpu_index) {
     gpu_ids_raw = get_cached_device_buffer(ids_bytes);
     if (!gpu_ids_raw) { ce_transfer_per_block<Type>(num_blocks, start_layer_id, num_layers, kv_dim, gpu_block_ids, gpu_tensor_handler, gpu_startoff_inside_chunks_int64, cpu_block_ids, cpu_ptr_int64, cpu_kv_stride_int64, cpu_layer_stride_int64, cpu_block_stride_int64, cpu_startoff_inside_chunks_int64, chunk_size_in_bytes, stream, is_host_to_device); return; }
-    cudaMemcpyAsync(gpu_ids_raw, gpu_block_ids, ids_bytes,
-                    cudaMemcpyHostToDevice, stream);
+    copy_index_h2d(gpu_ids_raw, gpu_block_ids, ids_bytes, stream,
+                   ce_config.index_off_copy_stream, 0);
     gpu_ids_cuda = at::from_blob(gpu_ids_raw, {num_blocks}, i64_cuda);
 
     if (is_host_to_device) {
       dst_ids_raw = get_cached_device_buffer(ids_bytes, 1);  // slot=1
       if (!dst_ids_raw) { ce_transfer_per_block<Type>(num_blocks, start_layer_id, num_layers, kv_dim, gpu_block_ids, gpu_tensor_handler, gpu_startoff_inside_chunks_int64, cpu_block_ids, cpu_ptr_int64, cpu_kv_stride_int64, cpu_layer_stride_int64, cpu_block_stride_int64, cpu_startoff_inside_chunks_int64, chunk_size_in_bytes, stream, is_host_to_device); return; }
-      cudaMemcpyAsync(dst_ids_raw, gpu_block_ids, ids_bytes,
-                      cudaMemcpyHostToDevice, stream);
+      copy_index_h2d(dst_ids_raw, gpu_block_ids, ids_bytes, stream,
+                     ce_config.index_off_copy_stream, 1);
       dst_ids_cuda = at::from_blob(dst_ids_raw, {num_blocks}, i64_cuda);
     }
   }
@@ -1246,8 +1288,8 @@ void ce_transfer_gather_direct(
   if (!ce_analysis.gpu_log_contig) {
     gpu_ids_raw = get_cached_device_buffer(ids_bytes);
     if (!gpu_ids_raw) { ce_transfer_per_block<Type>(num_blocks, start_layer_id, num_layers, kv_dim, gpu_block_ids, gpu_tensor_handler, gpu_startoff_inside_chunks_int64, cpu_block_ids, cpu_ptr_int64, cpu_kv_stride_int64, cpu_layer_stride_int64, cpu_block_stride_int64, cpu_startoff_inside_chunks_int64, chunk_size_in_bytes, stream, is_host_to_device); return; }
-    cudaMemcpyAsync(gpu_ids_raw, gpu_block_ids, ids_bytes,
-                    cudaMemcpyHostToDevice, stream);
+    copy_index_h2d(gpu_ids_raw, gpu_block_ids, ids_bytes, stream,
+                   ce_config.index_off_copy_stream, 0);
     gpu_ids_cuda = at::from_blob(gpu_ids_raw, {num_blocks}, i64_cuda);
   }
 

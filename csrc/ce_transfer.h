@@ -38,7 +38,19 @@ struct CETransferConfig {
   int gather_threads = 4;
   // NT store (AVX-512/AVX2 streaming store) for scatter/gather
   bool gather_nt = true;
+  // When set, block-id H2D in the CE gather paths is queued on a side stream.
+  // The data copy stream waits for that H2D instead of carrying it.  Default
+  // false keeps the historical memcpy on the data stream.  The gather paths
+  // synchronize the data stream before returning, so the side-stream events
+  // may be re-recorded on the next call.
+  bool index_off_copy_stream = false;
 };
+
+// H2D of a small index/metadata buffer.  ``off_copy_stream`` false is
+// cudaMemcpyAsync on ``data``.  True uses a per-thread index stream and makes
+// ``data`` wait.  ``slot`` is 0 or 1; each slot has its own event.
+void copy_index_h2d(void *dst, const void *src, size_t bytes,
+                    cudaStream_t data, bool off_copy_stream, int slot);
 enum class CEPath : int {
   PER_BLOCK = -1,       // baseline (path_opt_enabled == false)
   CONTIG_DIRECT = 0,    // contiguous source -> direct memcpy
