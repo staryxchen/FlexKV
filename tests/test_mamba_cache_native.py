@@ -191,6 +191,61 @@ def test_multitier_planner_public_interface(monkeypatch, accelerated):
         assert engine.mempool.num_used_blocks == 0
 
 
+def _chain3(tree):
+    """Three one-block nodes. Returns (head, mid, leaf) with physical ids 0, 1, 2."""
+    leaf = _insert(tree, 6)
+    mid = tree.split_node(leaf, 2)
+    head = tree.split_node(mid, 1)
+    return head, mid, leaf
+
+
+def test_native_release_unreachable_full_tail_matches_python():
+    if not hasattr(c_ext.CRadixTreeIndex, "set_mamba_release_unreachable_full_tail"):
+        pytest.skip("rebuild c_ext for coordinated Mamba tail release")
+    import torch
+    output = torch.empty(0, dtype=torch.int64)
+
+    kept = c_ext.CRadixTreeIndex(2)
+    head, mid, _leaf = _chain3(kept)
+    kept.set_mamba(mid, 0)
+    kept.set_mamba(head, 1)
+    assert kept.evict_mamba(output, 1) == 1
+    assert output.numel() == 0
+    assert head.has_mamba()
+    result = kept.match_prefix(_seq(6).block_hashes_i64(), 3, False)
+    assert result.num_matched_blocks == 3
+    assert result.mamba_hit_blocks == 1
+
+    released = c_ext.CRadixTreeIndex(2)
+    released.set_mamba_release_unreachable_full_tail(True)
+    head, mid, leaf = _chain3(released)
+    released.set_mamba(mid, 0)
+    released.set_mamba(head, 1)
+    assert released.evict_mamba(output, 1) == 1
+    assert set(output.tolist()) == {1, 2}
+    assert head.has_mamba()
+    assert not mid.has_mamba()
+    assert released.drain_freed_mamba_slots() == [0]
+    result = released.match_prefix(_seq(6).block_hashes_i64(), 3, False)
+    assert result.num_matched_blocks == 1
+    assert result.mamba_hit_blocks == 1
+    assert result.last_mamba_node is head
+
+    locked = c_ext.CRadixTreeIndex(2)
+    locked.set_mamba_release_unreachable_full_tail(True)
+    head, _mid, leaf = _chain3(locked)
+    locked.set_mamba(leaf, 0)
+    locked.set_mamba(head, 1)
+    leaf.lock()
+    assert locked.evict_mamba(output, 1) == 1
+    assert output.numel() == 0
+    assert not leaf.has_mamba()
+    leaf.unlock()
+    assert locked.evict_mamba(output, 1) == 1
+    assert set(output.tolist()) == {0, 1, 2}
+    assert locked.is_empty()
+
+
 def test_old_native_extension_fails_closed():
     # Missing methods are not silently treated as Full-only Mamba matches.
     assert hasattr(c_ext.CRadixTreeIndex, "set_mamba"), "Rebuild flexkv.c_ext for Mamba support"

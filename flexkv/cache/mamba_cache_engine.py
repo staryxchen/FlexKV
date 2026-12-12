@@ -125,6 +125,13 @@ class MambaCacheEngineMixin:
         # for_cache_tier resolves the tier's capacity into num_cpu_slots.
         # Each engine has its own tree, so mamba_host_slot stays tier-local.
         self.mamba_pool = MambaSlotPool(config.num_cpu_slots)
+        release = bool(getattr(config, "release_unreachable_full_tail", False))
+        setter = getattr(self.index, "set_mamba_release_unreachable_full_tail", None)
+        if release and not callable(setter):
+            raise NotImplementedError(
+                "Rebuild the native index to release unreachable Full tails with Mamba eviction")
+        if callable(setter):
+            setter(release)
 
     @property
     def mamba_enabled(self):

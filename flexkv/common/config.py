@@ -1,3 +1,4 @@
+import math
 import os
 import json
 import yaml
@@ -804,6 +805,17 @@ class MambaPoolConfig:
     batched_layer_kernel: bool = False
     # Block-id / member-table H2D leaves the data copy stream.
     index_off_copy_stream: bool = False
+    # Opt-in demand sizing. False keeps cpu_mamba_cache_ratio. The slot count is
+    # max(active sessions, ceil(device pool * factor)) * snapshots per path, and
+    # the bytes that ratio would have reserved go back to the Full KV pool.
+    demand_slots: bool = False
+    num_active_sessions: int = 0
+    device_pool_slots: int = 0
+    device_pool_factor: float = 1.0
+    snapshots_per_path: int = 1
+    # Opt-in. Evicting a checkpoint also frees Full pages deeper than every
+    # surviving checkpoint. False keeps those pages.
+    release_unreachable_full_tail: bool = False
     # Preserve auto (zero) requests and the block_num REMOTE byte budget across
     # registration/recompute; resolved capacities must not become new inputs.
     _requested_slots: Optional[Tuple[int, int, int]] = field(default=None, init=False, repr=False)
@@ -837,6 +849,21 @@ class MambaPoolConfig:
                 setattr(self, name, bool(value))
             elif type(value) is not bool:
                 raise ValueError(f"mamba.{name} must be a bool")
+        if type(self.demand_slots) is not bool:
+            raise ValueError("mamba.demand_slots must be a boolean")
+        if type(self.release_unreachable_full_tail) is not bool:
+            raise ValueError("mamba.release_unreachable_full_tail must be a boolean")
+        for name in ("num_active_sessions", "device_pool_slots"):
+            if type(getattr(self, name)) is not int or getattr(self, name) < 0:
+                raise ValueError(f"mamba.{name} must be a non-negative integer")
+        if type(self.snapshots_per_path) is not int or self.snapshots_per_path < 1:
+            raise ValueError("mamba.snapshots_per_path must be a positive integer")
+        if (isinstance(self.device_pool_factor, bool)
+                or not isinstance(self.device_pool_factor, (int, float))
+                or self.device_pool_factor <= 0):
+            raise ValueError("mamba.device_pool_factor must be a positive number")
+        if type(self.device_pool_factor) is int:
+            self.device_pool_factor = float(self.device_pool_factor)
 
     @property
     def has_pp_stage_layout(self) -> bool:
@@ -1337,6 +1364,63 @@ def _apply_mamba_checkpoint_env_overrides(user_config: UserConfig) -> UserConfig
     user_config.mamba = mamba
     return user_config
 
+
+def _parse_mamba_env_bool(raw: str, name: str) -> bool:
+    value = raw.strip().lower()
+    if value in ("1", "true", "yes", "on"):
+        return True
+    if value in ("0", "false", "no", "off"):
+        return False
+    raise ValueError(f"{name} must be a boolean, got {raw!r}")
+
+
+def apply_explicit_mamba_env_overrides(user_config: UserConfig) -> UserConfig:
+    """Let an explicitly set env var replace the matching yaml ``mamba:`` field.
+
+    Unset variables leave the file (or the dataclass default) unchanged, so one
+    knob can be flipped for an ablation without rewriting the yaml.
+    """
+    env_fields = (
+        ("FLEXKV_MAMBA_DEMAND_SLOTS", "demand_slots", "bool"),
+        ("FLEXKV_MAMBA_NUM_ACTIVE_SESSIONS", "num_active_sessions", "int"),
+        ("FLEXKV_MAMBA_DEVICE_POOL_SLOTS", "device_pool_slots", "int"),
+        ("FLEXKV_MAMBA_DEVICE_POOL_FACTOR", "device_pool_factor", "float"),
+        ("FLEXKV_MAMBA_SNAPSHOTS_PER_PATH", "snapshots_per_path", "int"),
+        ("FLEXKV_MAMBA_RELEASE_UNREACHABLE_FULL_TAIL", "release_unreachable_full_tail", "bool"),
+        ("FLEXKV_MAMBA_NUM_CPU_SLOTS", "num_cpu_slots", "int"),
+    )
+    mamba = dict(user_config.mamba or {})
+    touched = False
+    for env_name, key, kind in env_fields:
+        raw = os.environ.get(env_name)
+        if raw is None or raw.strip() == "":
+            continue
+        touched = True
+        try:
+            if kind == "bool":
+                mamba[key] = _parse_mamba_env_bool(raw, env_name)
+            elif kind == "int":
+                mamba[key] = int(raw)
+            else:
+                mamba[key] = float(raw)
+        except ValueError as exc:
+            if kind == "bool":
+                raise
+            raise ValueError(f"{env_name} must be a {kind}, got {raw!r}") from exc
+    if touched:
+        user_config.mamba = mamba
+    raw_ratio = os.environ.get("FLEXKV_CPU_MAMBA_CACHE_RATIO")
+    if raw_ratio is not None and raw_ratio.strip() != "":
+        try:
+            user_config.cpu_mamba_cache_ratio = float(raw_ratio)
+        except ValueError as exc:
+            raise ValueError(
+                f"FLEXKV_CPU_MAMBA_CACHE_RATIO must be a number, got {raw_ratio!r}"
+            ) from exc
+        if not 0 < user_config.cpu_mamba_cache_ratio < 1:
+            raise ValueError("cpu_mamba_cache_ratio must be in (0, 1)")
+    return user_config
+
 def load_user_config_from_file(config_file: str) -> UserConfig:
     # read json config file or yaml config file
     if config_file.endswith('.json'):
@@ -1362,7 +1446,8 @@ def load_user_config_from_file(config_file: str) -> UserConfig:
 
     from flexkv.cache.mamba_pipeline import apply_mamba_pipeline_env_overrides
     apply_mamba_pipeline_env_overrides(user_config)
-    return _apply_mamba_checkpoint_env_overrides(user_config)
+    _apply_mamba_checkpoint_env_overrides(user_config)
+    return apply_explicit_mamba_env_overrides(user_config)
 
 def load_user_config_from_env() -> UserConfig:
     swa_multi_group_env = os.getenv('FLEXKV_SWA_MULTI_GROUP')
@@ -1374,12 +1459,11 @@ def load_user_config_from_env() -> UserConfig:
             raise ValueError(f"FLEXKV_SWA_NUM_CPU_SLOTS must be positive, got {num_cpu_slots}")
         swa = {'num_cpu_slots': num_cpu_slots}
     mamba_slots_env = os.getenv('FLEXKV_MAMBA_NUM_CPU_SLOTS')
-    mamba_cfg = None
-    if mamba_slots_env is not None:
-        mamba_cfg = {'num_cpu_slots': int(mamba_slots_env)}
-    user = UserConfig(
-        mamba=mamba_cfg,
-        cpu_mamba_cache_ratio=float(os.getenv('FLEXKV_CPU_MAMBA_CACHE_RATIO', '0.1')),
+    user_config = UserConfig(
+        mamba=({'num_cpu_slots': int(mamba_slots_env)} if mamba_slots_env is not None else None),
+        # Explicit FLEXKV_CPU_MAMBA_CACHE_RATIO is applied below, so a bad
+        # value names the variable instead of failing inside float().
+        cpu_mamba_cache_ratio=0.1,
         swa=swa,
         enable_chunked_prefetch=bool(int(os.getenv('FLEXKV_ENABLE_CHUNKED_PREFETCH', 0))),
         prefetch_options=json.loads(os.getenv('FLEXKV_PREFETCH_OPTIONS', '{}')),
@@ -1411,8 +1495,9 @@ def load_user_config_from_env() -> UserConfig:
         ),
     )
     from flexkv.cache.mamba_pipeline import apply_mamba_pipeline_env_overrides
-    apply_mamba_pipeline_env_overrides(user)
-    return _apply_mamba_checkpoint_env_overrides(user)
+    apply_mamba_pipeline_env_overrides(user_config)
+    _apply_mamba_checkpoint_env_overrides(user_config)
+    return apply_explicit_mamba_env_overrides(user_config)
 
 def convert_to_block_num(size_in_GB: float, block_size_in_bytes: int) -> int:
     return int(size_in_GB * 1024 * 1024 * 1024 / block_size_in_bytes)
@@ -1507,6 +1592,76 @@ def mamba_config_from_user_dict(mapping: Optional[dict]) -> MambaPoolConfig:
     return cfg
 
 
+def _ceil_scaled_slots(count: int, factor: float) -> int:
+    """ceil(count * factor), treating values that landed on an integer as exact."""
+    scaled = count * float(factor)
+    nearest = round(scaled)
+    if abs(scaled - nearest) <= 1e-9 * max(1.0, abs(scaled)):
+        return int(nearest)
+    return int(math.ceil(scaled))
+
+
+def mamba_demand_slot_count(
+    num_active_sessions: int,
+    device_pool_slots: int,
+    device_pool_factor: float,
+    snapshots_per_path: int,
+) -> int:
+    """Host slots for ``max(sessions, ceil(device_pool * factor)) * snapshots``.
+
+    ``num_active_sessions`` is the concurrent-session base. ``device_pool_slots``
+    times ``device_pool_factor`` is the alternative base (device Mamba pool
+    scaled like a HiCache ratio). When both are set, the larger base wins so
+    neither signal under-sizes the pool. At least one base must be positive.
+    """
+    if type(num_active_sessions) is not int or num_active_sessions < 0:
+        raise ValueError("mamba.num_active_sessions must be a non-negative integer")
+    if type(device_pool_slots) is not int or device_pool_slots < 0:
+        raise ValueError("mamba.device_pool_slots must be a non-negative integer")
+    if type(snapshots_per_path) is not int or snapshots_per_path < 1:
+        raise ValueError("mamba.snapshots_per_path must be a positive integer")
+    if (isinstance(device_pool_factor, bool)
+            or not isinstance(device_pool_factor, (int, float))
+            or device_pool_factor <= 0):
+        raise ValueError("mamba.device_pool_factor must be a positive number")
+    device_base = (
+        _ceil_scaled_slots(device_pool_slots, float(device_pool_factor))
+        if device_pool_slots > 0 else 0
+    )
+    base = max(num_active_sessions, device_base)
+    if base < 1:
+        raise ValueError(
+            "mamba.demand_slots requires num_active_sessions or device_pool_slots")
+    return base * snapshots_per_path
+
+
+def align_mamba_tier_slots(
+    demand: int,
+    tier_budget: int,
+    snapshot_bytes: int,
+    full_block_bytes: int,
+    file_count: int,
+) -> int:
+    """Fit ``demand`` snapshots into one tier and leave one Full block per device.
+
+    Rounds down to a multiple of ``file_count``. When demand is smaller than the
+    device count but the tier can hold one slot per device, returns that
+    minimum. When the tier cannot hold the minimum, returns ``demand`` so the
+    caller still reports the existing budget error.
+    """
+    if (type(demand) is not int or demand < 1 or type(file_count) is not int
+            or file_count < 1 or snapshot_bytes <= 0 or full_block_bytes <= 0
+            or tier_budget <= 0):
+        raise ValueError("Mamba tier sizing needs a positive demand, budget, and file count")
+    max_slots = (tier_budget - full_block_bytes * file_count) // snapshot_bytes
+    if max_slots < file_count:
+        return demand
+    chosen = min(demand, max_slots)
+    if chosen < file_count:
+        chosen = file_count
+    return (chosen // file_count) * file_count
+
+
 def configure_mamba_pool(
     model_config: ModelConfig,
     cache_config: CacheConfig,
@@ -1517,6 +1672,11 @@ def configure_mamba_pool(
 
     Mamba groups use tpb=1 and kv_dim=1; Full groups are deliberately untouched.
     Calling again is idempotent: the budget is never reduced in place.
+
+    Slot count priority, per tier: explicit ``num_*_slots``, then demand sizing
+    when ``mamba.demand_slots`` is set, then ``cpu_mamba_cache_ratio``. Demand
+    sizing uses the session / device-pool estimate and leaves the unused bytes
+    in the Full KV pool on CPU, SSD, and PCFS.
     """
     if not layer_groups:
         raise ValueError("Mamba requires at least one registered state group")
@@ -1575,10 +1735,39 @@ def configure_mamba_pool(
         raise ValueError("Mamba requires a positive cpu_cache_gb budget")
     full_bytes = block_size_in_bytes_for_cache(model_config, cache_config)
     requested = cfg._requested_slots or (cfg.num_cpu_slots, cfg.num_ssd_slots, cfg.num_remote_slots)
-    slots = requested[0] or int(budget * cache_config.cpu_mamba_cache_ratio) // snapshot_bytes
+    ratio_slots = int(budget * cache_config.cpu_mamba_cache_ratio) // snapshot_bytes
+    # Explicit slot counts still win. Demand replaces only the ratio path, and
+    # only when the CPU request was left at zero (the historical "auto" value).
+    demand_count = None
+    if cfg.demand_slots and requested[0] == 0:
+        demand_count = mamba_demand_slot_count(
+            cfg.num_active_sessions,
+            cfg.device_pool_slots,
+            cfg.device_pool_factor,
+            cfg.snapshots_per_path,
+        )
+    if requested[0]:
+        slots = requested[0]
+    elif demand_count is not None:
+        slots = align_mamba_tier_slots(
+            demand_count, budget, snapshot_bytes, full_bytes, 1)
+    else:
+        slots = ratio_slots
     full_blocks = (budget - slots * snapshot_bytes) // full_bytes
     if slots < 1 or full_blocks < 1:
         raise ValueError("CPU budget must fit at least one Mamba slot and one Full KV block")
+    if demand_count is not None:
+        returned_bytes = (ratio_slots - slots) * snapshot_bytes
+        flexkv_logger.info(
+            f"Mamba demand sizing: cpu_slots={slots} "
+            f"(active_sessions={cfg.num_active_sessions}, "
+            f"device_pool_slots={cfg.device_pool_slots}, "
+            f"device_pool_factor={cfg.device_pool_factor}, "
+            f"snapshots_per_path={cfg.snapshots_per_path}); "
+            f"fixed-ratio reservation would be {ratio_slots} slots; "
+            f"full_kv_byte_delta={returned_bytes} "
+            f"(positive means bytes returned to Full KV versus the ratio split)"
+        )
 
     def split_tier(tier: str, tier_budget: int, explicit_slots: int,
                    file_count: int) -> Tuple[int, int]:
@@ -1586,9 +1775,21 @@ def configure_mamba_pool(
             raise ValueError(f"Mamba {tier} requires a positive byte budget and file/device count")
         if explicit_slots and explicit_slots % file_count:
             raise ValueError(f"Mamba {tier} slots must be divisible by file/device count {file_count}")
-        # The CPU's actual state fraction (including explicit slots) also
-        # partitions cold-tier budgets. Round DOWN, never allocate padding.
-        tier_slots = explicit_slots or ((tier_budget * slots // budget) // file_count * file_count)
+        if explicit_slots:
+            tier_slots = explicit_slots
+        elif demand_count is not None:
+            # Same session/path estimate on every tier. A larger SSD does not
+            # grow the state pool; the leftover bytes stay Full KV blocks.
+            tier_slots = align_mamba_tier_slots(
+                demand_count, tier_budget, snapshot_bytes, full_bytes, file_count)
+            flexkv_logger.info(
+                f"Mamba demand sizing: {tier}_slots={tier_slots} "
+                f"(demand={demand_count}, file_count={file_count})"
+            )
+        else:
+            # The CPU's actual state fraction (including explicit slots) also
+            # partitions cold-tier budgets. Round DOWN, never allocate padding.
+            tier_slots = (tier_budget * slots // budget) // file_count * file_count
         tier_full = ((tier_budget - tier_slots * snapshot_bytes) // full_bytes
                      // file_count * file_count)
         if tier_slots < file_count or tier_full < file_count:

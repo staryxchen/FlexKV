@@ -470,6 +470,92 @@ CRadixNode *CRadixTreeIndex::cascade_delete_tombstone_leaves(
   return parent;
 }
 
+namespace {
+
+std::vector<CRadixNode *> copy_children(CRadixNode *node) {
+  std::vector<CRadixNode *> kids;
+  kids.reserve(static_cast<size_t>(node->get_num_children()));
+  node->for_each_child([&](HashType, CRadixNode *child) { kids.push_back(child); });
+  return kids;
+}
+
+}  // namespace
+
+bool CRadixTreeIndex::subtree_has_live_mamba(CRadixNode *node) {
+  if (node->has_mamba()) {
+    return true;
+  }
+  for (CRadixNode *child : copy_children(node)) {
+    if (subtree_has_live_mamba(child)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool CRadixTreeIndex::subtree_must_keep_full(CRadixNode *node) {
+  // A pin or a live SWA window anywhere below still needs these Full pages.
+  if (node->in_use() || node->has_swa()) {
+    return true;
+  }
+  for (CRadixNode *child : copy_children(node)) {
+    if (subtree_must_keep_full(child)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+void CRadixTreeIndex::note_mamba_parent_leaf(CRadixNode *parent) {
+  if (parent != nullptr && !is_root(parent) && parent->is_leaf() &&
+      !parent->get_leaf_state()) {
+    add_leaf(parent);
+  }
+}
+
+void CRadixTreeIndex::delete_mamba_tail_subtree(CRadixNode *node,
+                                                std::vector<int64_t> &out_blocks) {
+  // Caller guarantees an unpinned, checkpoint-free, SWA-free subtree.
+  assert(!node->has_mamba());
+  assert(!node->has_swa());
+  assert(!node->in_use());
+  for (CRadixNode *child : copy_children(node)) {
+    delete_mamba_tail_subtree(child, out_blocks);
+  }
+  // detach_leaf_collect requires the node to be on the leaf list.
+  if (!node->get_leaf_state()) {
+    add_leaf(node);
+  }
+  detach_leaf_collect(node, out_blocks, nullptr);
+}
+
+void CRadixTreeIndex::release_mamba_side_tails(CRadixNode *node,
+                                               std::vector<int64_t> &out_blocks) {
+  for (CRadixNode *child : copy_children(node)) {
+    if (subtree_has_live_mamba(child) || subtree_must_keep_full(child)) {
+      release_mamba_side_tails(child, out_blocks);
+    } else {
+      delete_mamba_tail_subtree(child, out_blocks);
+      // The kept parent may have just become a leaf. Cascade is not run here,
+      // so record that leaf explicitly (add_leaf asserts it was not one).
+      note_mamba_parent_leaf(node);
+    }
+  }
+}
+
+void CRadixTreeIndex::reclaim_unreachable_full_tail(
+    CRadixNode *node, std::vector<int64_t> &out_blocks) {
+  // `node` already lost its checkpoint. Keep it when it is still the path to
+  // a deeper checkpoint, a pin, or a SWA window (fork ancestors stay).
+  if (subtree_has_live_mamba(node) || subtree_must_keep_full(node)) {
+    release_mamba_side_tails(node, out_blocks);
+    return;
+  }
+  CRadixNode *parent = node->get_parent();
+  delete_mamba_tail_subtree(node, out_blocks);
+  cascade_delete_tombstone_leaves(parent, out_blocks, nullptr);
+}
+
 int CRadixTreeIndex::evict(torch::Tensor &evicted_blocks, int num_evicted) {
   auto options = torch::TensorOptions()
                      .dtype(torch::kInt64)
@@ -632,9 +718,13 @@ int CRadixTreeIndex::evict_mamba(torch::Tensor &evicted_full_blocks,
     }
     assert(x->has_mamba()); // nodes on the Mamba-LRU always carry a live slot
     if (!x->is_leaf()) {
-      // Internal node: drop Mamba only, keep Full KV.
+      // Internal node: drop Mamba. Full KV stays unless the opt-in tail
+      // reclaim decides these pages can no longer resume a linear layer.
       record_freed_mamba_slot(x); // also unlinks from Mamba-LRU
       num_mamba_freed++;
+      if (mamba_release_unreachable_full_tail_) {
+        reclaim_unreachable_full_tail(x, freed_full);
+      }
     } else if (x->get_lock_cnt() > 0 || x->get_swa_lock_ref() > 0) {
       // Leaf whose Full is still locked: drop Mamba only.
       record_freed_mamba_slot(x);
@@ -644,7 +734,11 @@ int CRadixTreeIndex::evict_mamba(torch::Tensor &evicted_full_blocks,
       // the resulting tombstone leaves (I2) via the shared helper.
       num_mamba_freed++;
       CRadixNode *parent = detach_leaf_collect(x, freed_full, nullptr);
-      cascade_delete_tombstone_leaves(parent, freed_full, nullptr);
+      CRadixNode *survivor =
+          cascade_delete_tombstone_leaves(parent, freed_full, nullptr);
+      if (mamba_release_unreachable_full_tail_ && survivor != nullptr) {
+        release_mamba_side_tails(survivor, freed_full);
+      }
     }
   }
 

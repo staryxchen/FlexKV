@@ -301,6 +301,9 @@ class RadixTreeIndex:
         # a tombstone and an unconditional cascade would over-evict valid
         # ancestors. evict_mamba() needs no gate (it only runs when Mamba is enabled).
         self._mamba_enabled: bool = False
+        # Opt-in. False keeps "drop the Mamba slot, leave Full KV". True also
+        # frees Full pages that sit past every surviving checkpoint.
+        self._mamba_release_unreachable_full_tail: bool = False
 
     def reset(self) -> None:
         self.root_node = RadixNode(block_hashes=np.array([], dtype=np.int64),
@@ -512,6 +515,16 @@ class RadixTreeIndex:
         node.mamba_last_access_time = time.time()
         self._mamba_lru_add_mru(node)
         self._mamba_enabled = True  # arm the I2 cascade in full-KV evict()
+
+    def set_mamba_release_unreachable_full_tail(self, enabled: bool) -> None:
+        """Release Full pages no surviving checkpoint can resume, on evict_mamba.
+
+        Default false. A fork ancestor of a live checkpoint, any pin
+        (``mamba_lock_ref``, Full ``lock_cnt``, SWA lock), and a live SWA
+        window keep their Full pages. The flag is a deployment choice and
+        stays set across ``reset``.
+        """
+        self._mamba_release_unreachable_full_tail = bool(enabled)
 
     def promote_mamba(self, node: RadixNode) -> None:
         """Refresh a node's Mamba recency on read-hit: splice it to the Mamba-LRU MRU.
@@ -903,6 +916,10 @@ class RadixTreeIndex:
         Freed Mamba slots are buffered in ``_freed_mamba_slots`` (drain to the pool).
         Returns ``(evicted_full_blocks, num_mamba_freed)`` — the full physical
         blocks freed by leaf/tombstone deletions (to recycle into the mempool).
+
+        With ``set_mamba_release_unreachable_full_tail(True)``, Full pages that
+        sit strictly deeper than every surviving checkpoint are freed too.
+        Fork ancestors of a live checkpoint, pins, and live SWA windows stay.
         """
         evicted_full_blocks = np.array([], dtype=np.int64)
         num_mamba_freed = 0
@@ -912,9 +929,14 @@ class RadixTreeIndex:
                 break
             assert x.has_mamba(), "node on Mamba-LRU must carry a live Mamba slot"
             if not x.is_leaf():
-                # Internal node: drop Mamba only, keep Full KV.
+                # Internal node: drop Mamba. Full KV stays unless the opt-in
+                # tail reclaim decides these pages can no longer resume.
                 self.record_freed_mamba_slot(x)
                 num_mamba_freed += 1
+                if self._mamba_release_unreachable_full_tail:
+                    extra = self._reclaim_unreachable_full_tail(x)
+                    if extra.size:
+                        evicted_full_blocks = np.concatenate([evicted_full_blocks, extra])
             elif x.lock_cnt > 0 or x.swa_lock_ref > 0:
                 # Leaf whose Full is still locked: drop Mamba only.
                 self.record_freed_mamba_slot(x)
@@ -934,11 +956,80 @@ class RadixTreeIndex:
                     self.leaf_nodes[parent.head_hash()] = parent
                 # Cascade: a parent that just became a tombstone leaf is
                 # meaningless (I2) — delete it and continue up.
-                freed_full, _freed_hashes, _survivor = \
+                freed_full, _freed_hashes, survivor = \
                     self._iteratively_delete_tombstone_leaf(parent)
                 if freed_full.size:
                     evicted_full_blocks = np.concatenate([evicted_full_blocks, freed_full])
+                if self._mamba_release_unreachable_full_tail and survivor is not None:
+                    extra = self._release_mamba_side_tails(survivor)
+                    if extra.size:
+                        evicted_full_blocks = np.concatenate([evicted_full_blocks, extra])
         return evicted_full_blocks, num_mamba_freed
+
+    def _subtree_has_live_mamba(self, node: RadixNode) -> bool:
+        if node.has_mamba():
+            return True
+        return any(self._subtree_has_live_mamba(child) for child in node.children.values())
+
+    def _subtree_must_keep_full(self, node: RadixNode) -> bool:
+        """A pin or a live SWA window anywhere in the subtree still needs its Full pages."""
+        if node.in_use() or node.has_swa():
+            return True
+        return any(self._subtree_must_keep_full(child) for child in node.children.values())
+
+    def _delete_mamba_tail_subtree(self, node: RadixNode) -> np.ndarray:
+        """Delete an unpinned, checkpoint-free subtree and return its Full blocks."""
+        assert not node.has_mamba()
+        assert not node.has_swa()
+        assert not node.in_use()
+        freed = np.array([], dtype=np.int64)
+        for child in list(node.children.values()):
+            child_freed = self._delete_mamba_tail_subtree(child)
+            if child_freed.size:
+                freed = np.concatenate([freed, child_freed])
+        parent = node.parent
+        assert parent is not None
+        parent.children.pop(node.head_hash(), None)
+        self.leaf_nodes.pop(node.head_hash(), None)
+        self.record_freed_swa_slot(node)
+        self.record_freed_mamba_slot(node)
+        if node.physical_blocks.size:
+            freed = (np.concatenate([freed, node.physical_blocks])
+                     if freed.size else node.physical_blocks)
+        node.parent = None
+        if parent.is_leaf() and not parent.is_root():
+            self.leaf_nodes[parent.head_hash()] = parent
+        return freed
+
+    def _release_mamba_side_tails(self, node: RadixNode) -> np.ndarray:
+        """Drop children that no surviving checkpoint, pin, or SWA window needs."""
+        freed = np.array([], dtype=np.int64)
+        for child in list(node.children.values()):
+            if (self._subtree_has_live_mamba(child)
+                    or self._subtree_must_keep_full(child)):
+                extra = self._release_mamba_side_tails(child)
+            else:
+                extra = self._delete_mamba_tail_subtree(child)
+            if extra.size:
+                freed = np.concatenate([freed, extra]) if freed.size else extra
+        return freed
+
+    def _reclaim_unreachable_full_tail(self, node: RadixNode) -> np.ndarray:
+        """Free Full pages linear attention can no longer resume after `node` lost its slot.
+
+        ``node`` stays when it is still the path to a deeper checkpoint, a pin,
+        or a SWA window, so fork ancestors are preserved. Otherwise the subtree
+        is past the parent checkpoint and is deleted, then tombstone ancestors
+        cascade the same way a leaf deletion does.
+        """
+        if self._subtree_has_live_mamba(node) or self._subtree_must_keep_full(node):
+            return self._release_mamba_side_tails(node)
+        parent = node.parent
+        freed = self._delete_mamba_tail_subtree(node)
+        cascade, _hashes, _survivor = self._iteratively_delete_tombstone_leaf(parent)
+        if cascade.size:
+            freed = np.concatenate([freed, cascade]) if freed.size else cascade
+        return freed
 
     def _iteratively_delete_tombstone_leaf(
             self, node: RadixNode) -> Tuple[np.ndarray, np.ndarray, Optional[RadixNode]]:
