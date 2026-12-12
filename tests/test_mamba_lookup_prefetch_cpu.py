@@ -414,10 +414,20 @@ class PlannerTests(unittest.TestCase):
         plan = value.get(1, tokens, mask, np.arange(8, dtype=np.int64), 0,
                          mamba_aware=True, count_only=True)
         graph = plan[0]
-        self.assertIsNotNone(getattr(graph, "mamba_prefetch_session", None))
+        session = getattr(graph, "mamba_prefetch_session", None)
+        self.assertIsNotNone(session)
         self.assertFalse(any(op.transfer_type == T.H2D for op in graph._op_map.values()))
         self.assertTrue(any(op.transfer_type == T.REMOTE2H for op in graph._op_map.values()))
-        graph.mamba_prefetch_session.abort("request_abort")
+        detached = ENV["detach_mamba_prefetch_session"](graph)
+        self.assertIs(detached, session)
+        self.assertFalse(hasattr(graph, "mamba_prefetch_session"))
+        import pickle
+        try:
+            pickle.dumps(graph)
+        except Exception as exc:
+            self.assertNotIn("plan_mamba_host_prefetch", str(exc))
+            self.assertNotIn("local object", str(exc))
+        session.abort("request_abort")
 
     def test_ssd_release_splits_only_when_the_layout_can_slice(self):
         value = tier_planner(ssd=True, remote=False)

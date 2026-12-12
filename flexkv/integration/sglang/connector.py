@@ -1502,8 +1502,10 @@ class FlexKVConnector:
                 session = None
                 engine = getattr(getattr(self, "kv_manager", None), "kv_task_engine", None)
                 task = None if engine is None else engine.tasks.get(fkv_task_id)
-                if task is not None and getattr(task, "graph", None) is not None:
-                    session = getattr(task.graph, "mamba_prefetch_session", None)
+                if task is not None:
+                    session = getattr(task, "mamba_prefetch_session", None)
+                    if session is None and getattr(task, "graph", None) is not None:
+                        session = getattr(task.graph, "mamba_prefetch_session", None)
                 if session is not None:
                     session.poll(event="demand")
                     local_blocks = int(session.commit().mamba_blocks)

@@ -578,6 +578,21 @@ class LayerReleaseGate:
         return ready, failed
 
 
+def detach_mamba_prefetch_session(graph: Any) -> Any:
+    """Remove the parent-process session before the graph is pickled to a worker.
+
+    The session owns reservations and callbacks. Those closures cannot cross
+    a spawn boundary, and the worker only needs the read ops.
+    """
+    session = getattr(graph, "mamba_prefetch_session", None)
+    if session is not None:
+        try:
+            del graph.mamba_prefetch_session
+        except AttributeError:
+            pass
+    return session
+
+
 def staging_release_key(op: Any) -> str:
     pool = getattr(op, "pool_id", None)
     pool_name = getattr(pool, "name", str(pool))

@@ -607,11 +607,15 @@ class KVTaskManager:
             op_callback_dict=op_callback_dict)
 
         self.graph_to_task[graph.graph_id] = task_id
-        session = getattr(graph, "mamba_prefetch_session", None)
+        from flexkv.cache.mamba_pipeline import detach_mamba_prefetch_session
+        session = detach_mamba_prefetch_session(graph)
         if session is not None:
             # LOOKUP has returned. Start the host reads now and hold the GET
             # open until launch rebuilds an H2D for the committed prefix.
-            self.tasks[task_id].mamba_prefetch_hold = True
+            # The session stays on the task: submit pickles only the read ops.
+            task = self.tasks[task_id]
+            task.mamba_prefetch_session = session
+            task.mamba_prefetch_hold = True
             session.mark_submitted(graph._op_map.keys())
             if getattr(self, "transfer_handles", None):
                 for transfer_handle in self.transfer_handles:
@@ -1188,7 +1192,9 @@ class KVTaskManager:
         from flexkv.cache.mamba_pipeline import clamp_commit_to_agreed
         from flexkv.common.block import SequenceMeta
 
-        session = getattr(getattr(task, "graph", None), "mamba_prefetch_session", None)
+        session = getattr(task, "mamba_prefetch_session", None)
+        if session is None:
+            session = getattr(getattr(task, "graph", None), "mamba_prefetch_session", None)
         if session is None:
             task.mamba_prefetch_hold = False
             return
