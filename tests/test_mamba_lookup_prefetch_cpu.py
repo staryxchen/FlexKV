@@ -65,6 +65,7 @@ def _load_config():
         "LayerGroupSpec", "MambaPoolConfig", "CacheConfig", "UserConfig",
         "ModelConfig", "RankInfo", "parse_path_list",
         "load_user_config_from_file", "load_user_config_from_env",
+        "_apply_mamba_checkpoint_env_overrides",
         "update_default_config_from_user_config",
         "block_size_in_bytes_for_cache", "convert_to_block_num",
     })
