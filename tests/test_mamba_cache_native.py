@@ -224,7 +224,7 @@ def test_native_release_unreachable_full_tail_matches_python():
     assert released.evict_mamba(output, 1) == 1
     assert set(output.tolist()) == {1, 2}
     assert head.has_mamba()
-    assert not mid.has_mamba()
+    assert head.num_children() == 0
     assert released.drain_freed_mamba_slots() == [0]
     result = released.match_prefix(_seq(6).block_hashes_i64(), 3, False)
     assert result.num_matched_blocks == 1

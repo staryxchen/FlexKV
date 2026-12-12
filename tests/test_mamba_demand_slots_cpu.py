@@ -513,6 +513,47 @@ class CoordinatedEvictionTests(unittest.TestCase):
         self.assertEqual(tree.drain_freed_mamba_slots(), [0])
         self.assertEqual(tree.total_cached_blocks(), 4)
 
+    def test_live_swa_on_the_victim_leaf_keeps_full_pages(self):
+        self.tree.set_mamba_release_unreachable_full_tail(True)
+        leaf = self.tree.insert(TREE.seq(range(4)), TREE.ids(0, 1))
+        self.tree.set_mamba(leaf, 0)
+        self.tree.set_swa(leaf, 3)
+        blocks, count = self.tree.evict_mamba(1)
+        self.assertEqual((len(blocks), count), (0, 1))
+        self.assertFalse(leaf.has_mamba())
+        self.assertTrue(leaf.has_swa())
+        self.assertEqual(list(leaf.physical_blocks), [0, 1])
+        self.assertEqual(self.tree.drain_freed_swa_slots(), [])
+
+    def test_checkpoint_free_sibling_is_freed_with_the_victim_branch(self):
+        self.tree.set_mamba_release_unreachable_full_tail(True)
+        head, mid, _leaf = _chain(self.tree)
+        sibling = self.tree.insert(TREE.seq([0, 1, 8, 9]), TREE.ids(3))
+        self.tree.set_mamba(mid, 0)
+        self.tree.set_mamba(head, 1)
+        blocks, count = self.tree.evict_mamba(1)
+        self.assertEqual(count, 1)
+        self.assertEqual(set(blocks), {1, 2, 3})
+        self.assertTrue(head.has_mamba())
+        self.assertEqual(list(head.physical_blocks), [0])
+        self.assertEqual(head.num_children(), 0)
+        self.assertEqual(self.tree.total_cached_blocks(), 1)
+        self.assertFalse(sibling.has_mamba())
+
+    def test_deep_chain_does_not_recurse_off_the_stack(self):
+        self.tree.set_mamba_release_unreachable_full_tail(True)
+        depth = 1200
+        leaf = self.tree.insert(TREE.seq(range(depth * TPB)), TREE.ids(*range(depth)))
+        node = leaf
+        for length in range(depth - 1, 0, -1):
+            node = self.tree.split_node(node, length)
+        head = node
+        self.tree.set_mamba(head, 0)
+        blocks, count = self.tree.evict_mamba(1)
+        self.assertEqual(count, 1)
+        self.assertEqual(len(blocks), depth)
+        self.assertTrue(self.tree.is_empty())
+
     def test_reset_keeps_the_flag(self):
         self.tree.set_mamba_release_unreachable_full_tail(True)
         self.tree.reset()

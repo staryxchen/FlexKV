@@ -412,12 +412,15 @@ protected:
                                               std::vector<int64_t> *out_hashes);
 
   // Coordinated Mamba/Full eviction. Python RadixTreeIndex is the spec.
-  bool subtree_has_live_mamba(CRadixNode *node);
-  bool subtree_must_keep_full(CRadixNode *node);
-  void delete_mamba_tail_subtree(CRadixNode *node, std::vector<int64_t> &out_blocks);
-  void release_mamba_side_tails(CRadixNode *node, std::vector<int64_t> &out_blocks);
-  void reclaim_unreachable_full_tail(CRadixNode *node, std::vector<int64_t> &out_blocks);
+  // Iterative post-order: a long chain must not recurse, and each node is
+  // visited once.
   void note_mamba_parent_leaf(CRadixNode *parent);
+  void detach_mamba_tail_node(CRadixNode *node, std::vector<int64_t> &out_blocks);
+  // Returns true when ``root`` itself was deleted.
+  bool prune_unreachable_full(CRadixNode *root, bool keep_root,
+                              std::vector<int64_t> &out_blocks);
+  void reclaim_unreachable_full_tail(CRadixNode *node,
+                                     std::vector<int64_t> &out_blocks);
 
   // Validate a caller-supplied match anchor before any split, allocation, or
   // child-map mutation. A conflict raises std::runtime_error; ownership of the
