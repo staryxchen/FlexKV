@@ -9,6 +9,8 @@ byte-transfer validation; see test_mamba_cache_native.py.
 """
 import ast
 import hashlib
+import math
+import os
 import heapq
 import itertools
 import logging
@@ -95,6 +97,7 @@ def _environment():
     _load("flexkv/common/block.py", env, {"SequenceMeta", "_get_namespace_hash_key", "format_block_hash"})
     _load("flexkv/common/type.py", env)
     _load("flexkv/common/transfer.py", env)
+    _load("flexkv/cache/mamba_pipeline.py", env)
     _load("flexkv/cache/mempool.py", env)
     _load("flexkv/cache/radixtree.py", env, {"MatchResult", "RadixNode", "RadixTreeIndex"})
     _load("flexkv/cache/mamba_cache_engine.py", env)

@@ -267,6 +267,12 @@ class TransferOp:
     # per-stage on-demand H2D so each PP stage writes strictly to its own
     # allocated GPU slots without blocking or waiting on other PP stages).
     target_pp_rank: Optional[int] = None
+    # Set by the Mamba prefetch pipeline. None keeps the historical rule that
+    # a whole-KV staging op (layer_granularity <= 0) precedes every layerwise
+    # op. "full" / "state" let a layer start when its own bytes are on the host.
+    h2d_release_pool: Optional[str] = None
+    release_num_layers: int = 0
+    release_layers: Tuple[int, ...] = ()
 
     def __post_init__(self, is_swa: Optional[bool] = None) -> None:
         if is_swa is not None:
@@ -905,6 +911,23 @@ def _merge_span_by_user(
     return merged_list
 
 
+def _copy_h2d_release_meta(merged: TransferOp, ops: List[TransferOp]) -> None:
+    """Keep Mamba per-layer release tags when disk ops are merged by span."""
+    pools = {getattr(op, "h2d_release_pool", None) for op in ops}
+    pools.discard(None)
+    if len(pools) == 1:
+        merged.h2d_release_pool = pools.pop()
+    num_layers = 0
+    layers: List[int] = []
+    for op in ops:
+        num_layers = max(num_layers, int(getattr(op, "release_num_layers", 0) or 0))
+        layers.extend(int(layer) for layer in (getattr(op, "release_layers", ()) or ()))
+    if num_layers:
+        merged.release_num_layers = num_layers
+    if layers:
+        merged.release_layers = tuple(dict.fromkeys(layers))
+
+
 def _merge_ops(ops: List[TransferOp], transfer_type: TransferType,
                graph: TransferOpGraph,
                callbacks: List[Tuple[TransferOp, Callable]],
@@ -973,6 +996,7 @@ def _merge_ops(ops: List[TransferOp], transfer_type: TransferType,
         io_skipped=all(skipped) if skipped else False,
         span_gate=span_gate,
     )
+    _copy_h2d_release_meta(merged_op, ops)
     _attach_merged_callbacks(
         merged_op, ops, callbacks, op_callback_dict)
     return merged_op
@@ -1165,9 +1189,20 @@ def merge_to_batch_graph(batch_id: int,
         if any(op.pool_id not in (PoolId.FULL_KV, PoolId.MAMBA) for op in all_ops):
             raise ValueError("SWA + Mamba transfer is not supported")
         if layerwise_transfer:
-            if directions & {TransferType.REMOTE2H, TransferType.H2REMOTE}:
+            remote_ops = [
+                op for op in all_ops
+                if op.transfer_type in (TransferType.REMOTE2H, TransferType.H2REMOTE)
+            ]
+            # Tagged remote reads are host staging, then per-layer H2D. An
+            # untagged REMOTE2H is still a direct remote restore and rejected.
+            remote_is_staged = bool(remote_ops) and all(
+                getattr(op, "h2d_release_pool", None) for op in remote_ops)
+            if remote_ops and not remote_is_staged:
                 raise ValueError("Mamba layerwise remote GET is not supported")
-            if not directions <= {TransferType.H2D, TransferType.DISK2H}:
+            allowed = {TransferType.H2D, TransferType.DISK2H}
+            if remote_is_staged:
+                allowed.add(TransferType.REMOTE2H)
+            if not directions <= allowed:
                 raise ValueError("Mamba layerwise batches require local GET ops")
             if any(op.pp_gpu_block_ids is not None and op.target_pp_rank is None
                    for op in all_ops):
@@ -1379,9 +1414,53 @@ def merge_to_batch_graph(batch_id: int,
                 (op.layer_id, op.layer_granularity) for op in merged_disk2h_ops))
             if not spans:
                 spans = [(0, -1)]
+            # Release tags are opt-in. Without them a whole-KV read still
+            # precedes every layer, which is the historical Mamba GET.
+            release_ops = [
+                op for op in layerwise_disk2h_ops
+                if getattr(op, "h2d_release_pool", None)
+            ]
+            release_mode = bool(release_ops)
+            mamba_release_layers = set()
+            release_num_layers = 0
+            if release_mode:
+                for op in release_ops:
+                    release_num_layers = max(
+                        release_num_layers,
+                        int(getattr(op, "release_num_layers", 0) or 0),
+                    )
+                    if getattr(op, "h2d_release_pool", None) == "state":
+                        mamba_release_layers.update(
+                            int(layer) for layer in (getattr(op, "release_layers", ()) or ())
+                        )
+                if release_num_layers <= 0 and mamba_release_layers:
+                    release_num_layers = max(mamba_release_layers) + 1
+                if release_num_layers > 0:
+                    spans = [(layer, 1) for layer in range(release_num_layers)]
+
+            def _staging_feeds_layer(op, start, gran):
+                pool = getattr(op, "h2d_release_pool", None)
+                if not release_mode or not pool:
+                    return (op.layer_granularity <= 0
+                            or (op.layer_id == start and op.layer_granularity == gran))
+                if pool == "state":
+                    if not mamba_release_layers or gran <= 0:
+                        return True
+                    return start in mamba_release_layers
+                if op.layer_granularity <= 0:
+                    return True
+                return op.layer_id == start and op.layer_granularity == gran
+
+            def _span_includes_mamba(start, gran):
+                if not has_mamba:
+                    return False
+                if not release_mode or not mamba_release_layers or gran <= 0:
+                    return True
+                return start in mamba_release_layers
 
             layerwise_ops: List[LayerwiseTransferOp] = []
             for start, gran in spans:
+                include_mamba = _span_includes_mamba(start, gran)
                 layerwise_transfer_op = LayerwiseTransferOp(
                     graph_id=merged_graph.graph_id,
                     src_block_ids_h2d=h2d_src,
@@ -1392,23 +1471,25 @@ def merge_to_batch_graph(batch_id: int,
                     counter_id=counter_id,
                     layer_id=start,
                     layer_granularity=gran,
-                    mamba_src_block_ids_h2d=swa_h2d_src if has_mamba else empty_h2d,
-                    mamba_dst_block_ids_h2d=swa_h2d_dst if has_mamba else empty_h2d,
+                    mamba_src_block_ids_h2d=swa_h2d_src if include_mamba else empty_h2d,
+                    mamba_dst_block_ids_h2d=swa_h2d_dst if include_mamba else empty_h2d,
                     target_pp_rank=target_pp_rank,
                 )
                 merged_graph.add_transfer_op(layerwise_transfer_op)
-                if merged_remote2h_op is not None:
+                if merged_remote2h_op is not None and _staging_feeds_layer(
+                        merged_remote2h_op, start, gran):
                     merged_graph.add_dependency(
                         layerwise_transfer_op.op_id, merged_remote2h_op.op_id)
-                if merged_swa_remote2h_op is not None:
+                if merged_swa_remote2h_op is not None and _staging_feeds_layer(
+                        merged_swa_remote2h_op, start, gran):
                     merged_graph.add_dependency(
                         layerwise_transfer_op.op_id, merged_swa_remote2h_op.op_id)
                 for op in layerwise_disk2h_ops:
                     # Whole-KV DISK2H (gran<=0) precedes every LAYERWISE;
                     # a sliced DISK2H only precedes the matching span.
-                    if (op.layer_granularity <= 0
-                            or (op.layer_id == start
-                                and op.layer_granularity == gran)):
+                    # Release tags narrow that to the pool this layer actually
+                    # consumes, so a Full-only layer does not wait on the snapshot.
+                    if _staging_feeds_layer(op, start, gran):
                         merged_graph.add_dependency(
                             layerwise_transfer_op.op_id, op.op_id)
                 layerwise_ops.append(layerwise_transfer_op)

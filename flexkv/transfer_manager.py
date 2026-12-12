@@ -1372,7 +1372,6 @@ class TransferManagerInterProcessHandle(TransferManagerHandleBase):
                             nvtx.end_range(inner_range)
 
                         elif key.data == "finished_ops":
-                            # Selector reports finished_ops queue has data
                             has_finished_ops = True
 
                         elif key.data == "gpu_control":
@@ -1380,13 +1379,11 @@ class TransferManagerInterProcessHandle(TransferManagerHandleBase):
                             # must consume every request that is already queued.
                             transfer_manager.drain_gpu_control_requests()
 
-                    # Only collect finished_ops if selector reported data available
                     if has_finished_ops and not should_exit:
                         inner_range = nvtx.start_range(
                             message="TransferManagerInter.process_worker.results", color="red"
                         )
                         try:
-                            # Directly get from completed_queue without timeout to avoid poll
                             finished_ops = []
                             completed_queue = transfer_manager.transfer_engine.completed_queue
                             while not completed_queue.empty():

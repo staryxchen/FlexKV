@@ -108,6 +108,7 @@ def environment():
         max_file_size_gb=-1, server_recv_port="ipc:///mamba-test", index_accel=True,
         ssd_io_opt=True, iouring_entries=512, iouring_flags=0,
         kv_shared_across_ranks_mode="sharded")
+    load("flexkv/cache/mamba_pipeline.py", env)
     load("flexkv/common/config.py", env, {
         "LayerGroupSpec", "LayerMemberMap", "build_layer_member_map", "is_multi_group",
         "ModelConfig", "MambaPoolConfig", "CacheConfig", "configure_mamba_pool",

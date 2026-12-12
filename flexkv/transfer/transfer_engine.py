@@ -1208,8 +1208,8 @@ class TransferEngine:
 
         while self._running:
             try:
-                # Complete blocking with NO TIMEOUT for zero latency!
-                # Shutdown via pipe signal instead of timeout
+                # Complete blocking with NO TIMEOUT for zero latency.
+                # Shutdown via pipe signal instead of timeout.
                 events = sel.select(timeout=None)
 
                 new_graphs_num = 0
@@ -1274,50 +1274,9 @@ class TransferEngine:
                                         op_id = first
                                 else:
                                     op_id = payload
-                                if not op_succeeded:
-                                    # Keep trace state consistent even on failure.
-                                    trace.dec_inflight()
-                                    trace.consume_submit_ns(op_id)
-                                    self._handle_failed_op(op_id)
-                                    continue
-                                if op_id in self._child_to_parent_op_id:
-                                    # Replica op (LAYERWISE PP fan-out): decrement parent's
-                                    # pending_count and finalize parent when all replicas done.
-                                    parent_op_id = self._child_to_parent_op_id.pop(op_id)
-                                    child_op = self._child_id_to_child.pop(op_id)
-                                    self._merge_block_results(child_op, block_results)
-                                    free_op_from_buffer(child_op, self.pin_buffer)
-                                    if op_id in self.op_id_to_nvtx_range:
-                                        nvtx.end_range(self.op_id_to_nvtx_range.pop(op_id))
-                                    timing = self._emit_xfer_trace(op_id, metrics)
-                                    parent_op = self.op_id_to_op[parent_op_id]
-                                    self._merge_block_results(
-                                        parent_op, child_op.block_results)
-                                    # Slowest replica wins: the parent is not
-                                    # complete until every PP sibling lands, so
-                                    # its duration is the max, not whichever
-                                    # replica happened to be dequeued last.
-                                    self._accumulate_timing(parent_op, timing)
-                                    if hasattr(parent_op, "native_bw_bps"):
-                                        parent_op.native_bw_bps = max(
-                                            parent_op.native_bw_bps, native_bw_bps
-                                        )
-                                    parent_op.pending_count -= 1
-                                    if parent_op.pending_count == 0:
-                                        self._finalize_or_discard(parent_op, finished_ops)
-                                    flexkv_logger.debug(
-                                        f"[TransferEngine] child op {op_id} completed, "
-                                        f"parent op {parent_op_id} pending_count={parent_op.pending_count}")
-                                else:
-                                    op = self.op_id_to_op[op_id]
-                                    self._merge_block_results(op, block_results)
-                                    timing = self._emit_xfer_trace(op_id, metrics)
-                                    self._accumulate_timing(op, timing)
-                                    if hasattr(op, "native_bw_bps"):
-                                        op.native_bw_bps += native_bw_bps
-                                    op.pending_count -= 1
-                                    if op.pending_count == 0:
-                                        self._finalize_or_discard(op, finished_ops)
+                                self._consume_finished_op(
+                                    op_id, op_succeeded, metrics, block_results,
+                                    native_bw_bps, finished_ops)
                             except queue.Empty:
                                 break
                         nvtx.end_range(nvtx_r2)
@@ -1429,6 +1388,43 @@ class TransferEngine:
         except ValueError:
             return False
         return not isinstance(resolved_worker, dict)
+
+    def _consume_finished_op(
+        self, op_id, op_succeeded, metrics, block_results, native_bw_bps, finished_ops,
+    ) -> None:
+        """Apply one worker result and finalize the op when its count hits zero."""
+        if not op_succeeded:
+            trace.dec_inflight()
+            trace.consume_submit_ns(op_id)
+            self._handle_failed_op(op_id)
+            return
+        if op_id in self._child_to_parent_op_id:
+            parent_op_id = self._child_to_parent_op_id.pop(op_id)
+            child_op = self._child_id_to_child.pop(op_id)
+            self._merge_block_results(child_op, block_results)
+            free_op_from_buffer(child_op, self.pin_buffer)
+            if op_id in self.op_id_to_nvtx_range:
+                nvtx.end_range(self.op_id_to_nvtx_range.pop(op_id))
+            timing = self._emit_xfer_trace(op_id, metrics)
+            parent_op = self.op_id_to_op[parent_op_id]
+            self._merge_block_results(parent_op, child_op.block_results)
+            self._accumulate_timing(parent_op, timing)
+            if hasattr(parent_op, "native_bw_bps"):
+                parent_op.native_bw_bps = max(
+                    parent_op.native_bw_bps, native_bw_bps)
+            parent_op.pending_count -= 1
+            if parent_op.pending_count == 0:
+                self._finalize_or_discard(parent_op, finished_ops)
+            return
+        op = self.op_id_to_op[op_id]
+        self._merge_block_results(op, block_results)
+        timing = self._emit_xfer_trace(op_id, metrics)
+        self._accumulate_timing(op, timing)
+        if hasattr(op, "native_bw_bps"):
+            op.native_bw_bps += native_bw_bps
+        op.pending_count -= 1
+        if op.pending_count == 0:
+            self._finalize_or_discard(op, finished_ops)
 
     def _finalize_or_discard(self, op: TransferOp, finished_ops: List[TransferOp]) -> None:
         """Route a fully-drained op: discard if any replica of it failed,
