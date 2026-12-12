@@ -11,6 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+import yaml
 
 from flexkv.common.config import (
     CacheConfig,
@@ -19,7 +20,6 @@ from flexkv.common.config import (
     ModelConfig,
     apply_mamba_transfer_knobs,
     configure_mamba_pool,
-    load_user_config_from_file,
     mamba_config_from_user_dict,
     parse_mamba_knob_env,
 )
@@ -127,8 +127,10 @@ def test_knobs_default_off_and_env_overrides_yaml(monkeypatch, tmp_path):
     monkeypatch.setenv("FLEXKV_MAMBA_LAYER_CONTIGUOUS_SLOTS", "1")
     monkeypatch.setenv("FLEXKV_MAMBA_BATCHED_LAYER_KERNEL", "true")
     monkeypatch.delenv("FLEXKV_MAMBA_INDEX_OFF_COPY_STREAM", raising=False)
-    user = load_user_config_from_file(str(path))
-    loaded = mamba_config_from_user_dict(user.mamba)
+    # The file loader also applies the prefetch/checkpoint env helpers, which
+    # import the native extension. The knob contract is the yaml mapping plus
+    # env override, so load that mapping directly.
+    loaded = mamba_config_from_user_dict(yaml.safe_load(path.read_text())["mamba"])
     assert loaded.num_cpu_slots == 4
     assert loaded.layer_contiguous_slots is True
     assert loaded.batched_layer_kernel is True
