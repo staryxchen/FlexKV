@@ -2622,6 +2622,10 @@ class KVTaskEngine(KVTaskManager):
             keep,
             retreat,
         )
+        for handler in getattr(getattr(flexkv_logger, "logger", None), "handlers", ()):
+            flush = getattr(handler, "flush", None)
+            if flush is not None:
+                flush()
 
     def _prepare_mamba_pp_prefetch(self, parent, slot_mapping) -> None:
         """Decide whether PP stages copy the in-flight snapshot or the CPU checkpoint.

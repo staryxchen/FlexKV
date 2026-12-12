@@ -630,6 +630,19 @@ class GateAndPPTests(unittest.TestCase):
         self.assertEqual(plan.blocks, 0)
         self.assertEqual(plan.committed.reason, "deadline")
         self.assertEqual(plan.committed.mamba_blocks, 0)
+        # Launch is milliseconds after lookup. The budget has not fired, so
+        # the in-flight SSD read is still the hit SGLang already accepted.
+        pending = Session(
+            config=Config(
+                lookup_prefetch_split=True, prefetch_policy="timeout", timeout_budget_s=1.25),
+            lookup=lookup, created=0.0, deadline=1.25, clock=lambda: 0.01,
+            submitted=True, outstanding={1},
+            host_full_blocks=(1, 2, 3, 4), reservation_slot=9,
+        )
+        plan = plan_fn(pending)
+        self.assertTrue(plan.wait_for_reads)
+        self.assertEqual(plan.blocks, 4)
+        self.assertIsNone(plan.committed.reason)
 
     def _held_prefetch_engine(self, policy, deadline):
         KVTask = ENV["KVTask"]
@@ -737,6 +750,18 @@ class GateAndPPTests(unittest.TestCase):
         self.assertTrue(all(
             op.transfer_type == TransferType.H2D and op.pool_id == PoolId.FULL_KV
             for op in submitted[0]._op_map.values()))
+
+    def test_pp_prefetch_timeout_keeps_inflight_reads_until_deadline(self):
+        PoolId = ENV["PoolId"]
+        engine, parent, ops, submitted = self._held_prefetch_engine("timeout", 10.0)
+        engine.launch_pp_stage_load(
+            5, pp_rank=0, slot_mapping=np.arange(2, dtype=np.int64),
+            mamba_slot_mapping=np.array([1], dtype=np.int64))
+        self.assertEqual(submitted, [])
+        self.assertTrue(parent._mamba_pp_gate_h2d)
+        full_id = next(op.op_id for op in ops if op.pool_id == PoolId.FULL_KV)
+        parent.op_callback_dict[full_id](types.SimpleNamespace(failed=False, block_results=None))
+        self.assertEqual(len(submitted), 1)
 
     def test_pp_prefetch_timeout_retreats_without_h2d(self):
         TaskStatus = ENV["TaskStatus"]

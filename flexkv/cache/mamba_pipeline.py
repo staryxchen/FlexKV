@@ -270,18 +270,19 @@ class PrefetchLaunchPlan:
 def plan_prefetch_launch(session: Any) -> PrefetchLaunchPlan:
     """Poll once, then choose the restore length launch may use.
 
-    ``wait_complete`` does not give up the lookup while its reads are still
-    running. ``timeout`` and ``best_effort`` commit whatever is staged now,
-    including a retreat to the CPU checkpoint.
+    Reads that are already in flight stay the plan until a stop is recorded.
+    ``timeout`` records ``deadline`` only after the budget. ``best_effort``
+    records ``demand`` on this poll, so it commits whatever is staged now,
+    including a retreat to the CPU checkpoint. A stop never keeps a partial
+    snapshot.
     """
     session.poll(event="demand")
     committed = session.commit()
     reads_inflight = bool(getattr(session, "submitted", False) and getattr(session, "outstanding", ()))
     wait = (
-        session.config.prefetch_policy == "wait_complete"
+        reads_inflight
         and session.progress.stop_reason is None
         and not session.progress.failed
-        and reads_inflight
         and not session.keeps_snapshot(committed)
     )
     blocks = int(session.lookup.mamba_blocks) if wait else int(committed.mamba_blocks)
