@@ -1393,19 +1393,7 @@ class TransferManagerInterProcessHandle(TransferManagerHandleBase):
                                     break
 
                             if finished_ops:
-                                from flexkv.common.debug import log_hop
-                                for completed_op in finished_ops:
-                                    log_hop(
-                                        "manager_send", graph=completed_op.graph_id,
-                                        op=completed_op.op_id, type=completed_op.transfer_type,
-                                        q=id(completed_queue),
-                                    )
                                 result_conn.send(finished_ops)
-                                log_hop(
-                                    "manager_sent", n=len(finished_ops),
-                                    graph=",".join(str(op.graph_id) for op in finished_ops),
-                                    q=id(completed_queue),
-                                )
                         except Exception as e:
                             flexkv_logger.error(f"Error collecting finished ops: {e}")
                         nvtx.end_range(inner_range)
@@ -1564,12 +1552,6 @@ class TransferManagerInterProcessHandle(TransferManagerHandleBase):
                         finished_ops.extend(self.result_parent_conn.recv())
                         while self.result_parent_conn.poll():
                             finished_ops.extend(self.result_parent_conn.recv())
-                        from flexkv.common.debug import log_hop
-                        for completed_op in finished_ops:
-                            log_hop(
-                                "parent_recv", graph=completed_op.graph_id,
-                                op=completed_op.op_id, type=completed_op.transfer_type,
-                            )
                         return finished_ops
             except EOFError:
                 self._check_worker_health()

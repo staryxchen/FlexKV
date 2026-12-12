@@ -125,14 +125,6 @@ class FlexkvLogger:
 flexkv_logger = FlexkvLogger(os.getenv("FLEXKV_LOG_LEVEL", "INFO"))
 
 
-def log_hop(hop: str, **fields: Any) -> None:
-    """One line per completion-chain hop. Grep ``[FlexKV-Hop]``."""
-    parts = [f"hop={hop}", f"pid={os.getpid()}", f"tid={threading.get_ident()}"]
-    for key, value in fields.items():
-        parts.append(f"{key}={value}")
-    flexkv_logger.info("[FlexKV-Hop] " + " ".join(parts))
-
-
 @dataclass
 class _EvictionWindow:
     batches: int = 0

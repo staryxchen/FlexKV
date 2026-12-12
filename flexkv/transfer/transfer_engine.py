@@ -26,7 +26,7 @@ import nvtx
 import numpy as np
 import torch
 
-from flexkv.common.debug import flexkv_logger, log_hop
+from flexkv.common.debug import flexkv_logger
 from flexkv.common.pool import PoolId
 from flexkv.common.storage import StorageHandle, KVCacheLayoutType
 from flexkv.common.transfer import TransferOp, TransferOpGraph, TransferType, CompletedOp, WorkerKey
@@ -1274,16 +1274,9 @@ class TransferEngine:
                                         op_id = first
                                 else:
                                     op_id = payload
-                                try:
-                                    self._consume_finished_op(
-                                        op_id, op_succeeded, metrics, block_results,
-                                        native_bw_bps, finished_ops)
-                                except Exception:
-                                    log_hop("scheduler_error", op=op_id, detail="finish")
-                                    flexkv_logger.error(
-                                        "[FlexKV-Hop] hop=scheduler_error op=%s",
-                                        op_id, exc_info=True,
-                                    )
+                                self._consume_finished_op(
+                                    op_id, op_succeeded, metrics, block_results,
+                                    native_bw_bps, finished_ops)
                             except queue.Empty:
                                 break
                         nvtx.end_range(nvtx_r2)
@@ -1383,8 +1376,6 @@ class TransferEngine:
             to_schedule.extend(self._take_unparked_skip_io())
             for graph_id in completed_graph_ids:
                 self.completed_queue.put(CompletedOp.completed_graph(graph_id))
-                log_hop("scheduler_put", graph=graph_id, op=-1, type="graph",
-                        q=id(self.completed_queue))
 
     def _op_buffer_registered_here(self, op: TransferOp) -> bool:
         """The 'unified rule' shared by dispatch, _finalize_op and
@@ -1403,7 +1394,6 @@ class TransferEngine:
     ) -> None:
         """Apply one worker result and finalize the op when its count hits zero."""
         if not op_succeeded:
-            log_hop("scheduler_get", op=op_id, q=id(self.finished_ops_queue), detail="failed")
             trace.dec_inflight()
             trace.consume_submit_ns(op_id)
             self._handle_failed_op(op_id)
@@ -1423,11 +1413,6 @@ class TransferEngine:
                 parent_op.native_bw_bps = max(
                     parent_op.native_bw_bps, native_bw_bps)
             parent_op.pending_count -= 1
-            log_hop(
-                "scheduler_get", graph=parent_op.graph_id, op=parent_op.op_id,
-                type=parent_op.transfer_type.value, q=id(self.finished_ops_queue),
-                detail=f"replica={op_id} pending={parent_op.pending_count}",
-            )
             if parent_op.pending_count == 0:
                 self._finalize_or_discard(parent_op, finished_ops)
             return
@@ -1438,11 +1423,6 @@ class TransferEngine:
         if hasattr(op, "native_bw_bps"):
             op.native_bw_bps += native_bw_bps
         op.pending_count -= 1
-        log_hop(
-            "scheduler_get", graph=op.graph_id, op=op.op_id,
-            type=op.transfer_type.value, q=id(self.finished_ops_queue),
-            detail=f"pending={op.pending_count}",
-        )
         if op.pending_count == 0:
             self._finalize_or_discard(op, finished_ops)
 
@@ -1590,10 +1570,6 @@ class TransferEngine:
             e2e_ms=timing[2] if timing is not None else 0.0,
             native_bw_bps=getattr(op, "native_bw_bps", 0.0),
         ))
-        log_hop(
-            "scheduler_put", graph=op.graph_id, op=op.op_id, type=transfer_type_str,
-            q=id(self.completed_queue),
-        )
         finished_ops.append(op)
         del self.op_id_to_op[op.op_id]
 
@@ -1792,11 +1768,6 @@ class TransferEngine:
                     color=get_nvtx_range_color(replica.graph_id))
                 op.pending_count += 1
                 worker[wk].submit_transfer(replica)
-                log_hop(
-                    "scheduler_dispatch", graph=op.graph_id, op=op.op_id,
-                    type=op.transfer_type.value,
-                    detail=f"replica={replica.op_id} pp={wk.pp_rank} pending={op.pending_count}",
-                )
                 flexkv_logger.debug(
                     f"[TransferEngine] {label} fan-out: "
                     f"parent_op_id={op.op_id}, replica_op_id={replica.op_id}, "
@@ -1812,10 +1783,6 @@ class TransferEngine:
             )
             op.pending_count += 1
             worker.submit_transfer(op)
-            log_hop(
-                "scheduler_dispatch", graph=op.graph_id, op=op.op_id,
-                type=op.transfer_type.value, detail=f"pending={op.pending_count}",
-            )
 
     def submit_transfer_graph(self, transfer_graph: Union[TransferOpGraph, List[TransferOpGraph]]) -> None:
         """Submit a transfer graph for execution"""

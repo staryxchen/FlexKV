@@ -760,13 +760,6 @@ class KVTaskManager:
             # even when the graph is no longer in graph_to_task.
             self._release_prefetch_read_by_op(completed_op)
             if completed_op.graph_id not in self.graph_to_task:
-                kind = getattr(completed_op.transfer_type, "value", completed_op.transfer_type)
-                if kind in ("DISK2H", "REMOTE2H"):
-                    from flexkv.common.debug import log_hop
-                    log_hop(
-                        "task_drop", graph=completed_op.graph_id, op=completed_op.op_id,
-                        type=kind, detail="unmapped",
-                    )
                 continue
             task_id = self.graph_to_task[completed_op.graph_id]
             task = self.tasks[task_id]
@@ -1456,22 +1449,9 @@ class KVTaskManager:
                         results.append(aggregate)
                         self.uncompleted_ops.pop(op_key, None)
                         self.uncompleted_op_results.pop(op_key, None)
-                        kind = getattr(aggregate.transfer_type, "value", aggregate.transfer_type)
-                        from flexkv.common.debug import log_hop
-                        log_hop(
-                            "task_aggregate", graph=aggregate.graph_id, op=aggregate.op_id,
-                            type=kind, detail=f"count={completed_count}/{self.required_completed_count}",
-                        )
                     else:
                         self.uncompleted_ops[op_key] = completed_count
                         self.uncompleted_op_results[op_key] = aggregate
-                        kind = getattr(completed_op.transfer_type, "value", completed_op.transfer_type)
-                        from flexkv.common.debug import log_hop
-                        log_hop(
-                            "task_aggregate", graph=completed_op.graph_id, op=completed_op.op_id,
-                            type=kind,
-                            detail=f"waiting={completed_count}/{self.required_completed_count}",
-                        )
         return results
 
     @staticmethod
@@ -1603,9 +1583,6 @@ class KVTaskEngine(KVTaskManager):
             self._background_runtime_enabled = True
         if hasattr(self, "_prefetch") or getattr(self, "_background_runtime_enabled", False):
             self._start_runtime()
-            if getattr(self.cache_config, "enable_mamba_lookup_prefetch_split", False):
-                from flexkv.common.debug import log_hop
-                log_hop("runtime_start", detail="mamba_prefetch_reads")
 
     def _next_runtime_wakeup(self, poll_s):
         # A held Mamba GET has already submitted its DISK2H reads. Those
@@ -2537,26 +2514,12 @@ class KVTaskEngine(KVTaskManager):
         for wave in ready:
             info = parent._pp_release_children.get(wave.pp_rank)
             if info is None:
-                from flexkv.common.debug import log_hop
-                log_hop(
-                    "h2d_submit", op=wave.wave_id, detail=f"pp={wave.pp_rank} layer={wave.layer} status=no_child",
-                )
                 continue
             info["pending"].discard(wave.wave_id)
             info["inflight"].add(wave.wave_id)
             graphs.append(wave.graph)
         if not graphs:
             return
-        from flexkv.common.debug import log_hop
-        log_hop(
-            "h2d_submit",
-            detail=(
-                f"waves={len(graphs)} types="
-                f"{[next(iter(graph._op_map.values())).transfer_type.name for graph in graphs if graph._op_map]} "
-                f"layers="
-                f"{[getattr(next(iter(graph._op_map.values())), 'layer_id', None) for graph in graphs if graph._op_map]}"
-            ),
-        )
         for wave in ready:
             if parent._pp_release_children.get(wave.pp_rank) is None:
                 continue
@@ -2786,14 +2749,6 @@ class KVTaskEngine(KVTaskManager):
         if key is None and hasattr(op_id, "__int__"):
             key = keys.get(int(op_id))
         if key is None:
-            kind = getattr(completed_op, "transfer_type", None)
-            kind = getattr(kind, "value", kind)
-            if kind in ("DISK2H", "REMOTE2H"):
-                from flexkv.common.debug import log_hop
-                log_hop(
-                    "task_release", graph=getattr(completed_op, "graph_id", None),
-                    op=op_id, type=kind, detail="key_missing",
-                )
             return
         from flexkv.cache.mamba_pipeline import staging_op_failed
         graph_op = getattr(getattr(task, "graph", None), "_op_map", {}).get(op_id)
@@ -2809,11 +2764,6 @@ class KVTaskEngine(KVTaskManager):
         # this read, including a full-only layer whose eventfd never posts.
         if not failed and key in gate.failed:
             gate.failed.discard(key)
-        from flexkv.common.debug import log_hop
-        log_hop(
-            "task_release", graph=getattr(completed_op, "graph_id", None),
-            op=op_id, type=key, detail=f"task={task.task_id} failed={failed}",
-        )
         ready, failed_waves = gate.complete_key(key, failed=failed)
         self._account_pp_release(task, ready, failed_waves)
 

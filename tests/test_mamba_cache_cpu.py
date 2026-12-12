@@ -88,7 +88,6 @@ def _environment():
                    start_range=noop, end_range=noop, push_range=noop, pop_range=noop),
                flexkv_logger=types.SimpleNamespace(error=noop, debug=noop, info=noop,
                    is_enabled_for=lambda *a: False),
-               log_hop=lambda *a, **k: None,
                summarize_id_tensor=lambda *a: "ids",
                eviction_log_aggregator=types.SimpleNamespace(record=noop),
                GLOBAL_CONFIG_FROM_ENV=types.SimpleNamespace(enable_layerwise_transfer=False),
