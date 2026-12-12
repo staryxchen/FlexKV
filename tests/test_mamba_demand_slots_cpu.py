@@ -85,11 +85,22 @@ def _config_env():
         cpu_layout_type=_Layout.BLOCKFIRST, ssd_layout_type=_Layout.BLOCKFIRST,
         remote_layout_type=_Layout.BLOCKFIRST,
         kv_shared_across_ranks_mode="sharded")
+    # Pipeline env overrides live in this module. Load it whole so the config
+    # loaders can call them after the AST strip removes their import.
+    pipeline = ast.parse((ROOT / "flexkv/cache/mamba_pipeline.py").read_text())
+    pipeline = _StripImports().visit(pipeline)
+    pipeline.body.insert(0, ast.ImportFrom(
+        module="__future__", names=[ast.alias(name="annotations")], level=0))
+    ast.fix_missing_locations(pipeline)
+    exec(compile(pipeline, str(ROOT / "flexkv/cache/mamba_pipeline.py"), "exec"), env)
     _load("flexkv/common/config.py", env, {
         "LayerGroupSpec", "ModelConfig", "MambaPoolConfig", "CacheConfig", "UserConfig",
         "mamba_demand_slot_count", "align_mamba_tier_slots", "_ceil_scaled_slots",
         "configure_mamba_pool", "block_size_in_bytes_for_cache", "recompute_cache_block_counts",
         "apply_explicit_mamba_env_overrides", "_parse_mamba_env_bool",
+        "_apply_mamba_checkpoint_env_overrides",
+        "apply_mamba_transfer_knobs", "parse_mamba_knob_env", "_mamba_knob_env",
+        "mamba_config_from_user_dict",
         "load_user_config_from_file", "load_user_config_from_env", "parse_path_list",
     })
     return env
