@@ -720,6 +720,23 @@ class GateAndPPTests(unittest.TestCase):
         self.assertEqual(state_pools, [PoolId.MAMBA])
         self.assertNotEqual(engine.tasks[5].status, TaskStatus.COMPLETED)
 
+    def test_disk_completion_releases_h2d_without_the_chained_callback(self):
+        PoolId = ENV["PoolId"]
+        TransferType = ENV["TransferType"]
+        engine, parent, ops, submitted = self._held_prefetch_engine("wait_complete", None)
+        engine.launch_pp_stage_load(
+            5, pp_rank=0, slot_mapping=np.arange(2, dtype=np.int64),
+            mamba_slot_mapping=np.array([1], dtype=np.int64))
+        self.assertEqual(submitted, [])
+        parent.op_callback_dict.clear()
+        full_id = next(op.op_id for op in ops if op.pool_id == PoolId.FULL_KV)
+        engine._note_prefetch_read_completion(parent, types.SimpleNamespace(
+            op_id=full_id, transfer_type="DISK2H", block_results=None, failed=False))
+        self.assertEqual(len(submitted), 1)
+        self.assertTrue(all(
+            op.transfer_type == TransferType.H2D and op.pool_id == PoolId.FULL_KV
+            for op in submitted[0]._op_map.values()))
+
     def test_pp_prefetch_timeout_retreats_without_h2d(self):
         TaskStatus = ENV["TaskStatus"]
         logs = []

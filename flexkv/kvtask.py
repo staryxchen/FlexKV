@@ -836,6 +836,10 @@ class KVTaskManager:
                     completed_op.e2e_ms,
                 )
             has_callback = completed_op.op_id in task.op_callback_dict
+            # Open the layer gate before the chained callback. A false failure
+            # inside that callback used to drop the waves first, and the
+            # full-only layer then never posted its eventfd.
+            self._note_prefetch_read_completion(task, completed_op)
             if has_callback:
                 try:
                     invoke_op_callback(
@@ -848,6 +852,9 @@ class KVTaskManager:
                         f"op_id={completed_op.op_id}",
                         exc_info=True,
                     )
+            # Prefetch reads must open the H2D gate even when the chained
+            # callback is missing. The call above already did that when the
+            # staging-key map knows this op.
             if completed_op.is_graph_completed():
                 # Host prefetch finishing must not complete the GET. Launch
                 # still has to rebuild the H2D for the committed prefix.
@@ -2492,10 +2499,14 @@ class KVTaskEngine(KVTaskManager):
         for wave in ready:
             info = parent._pp_release_children.get(wave.pp_rank)
             if info is None:
+                flexkv_logger.info(
+                    "[FlexKV-Mamba] mamba_restore_h2d_submit pp_rank=%s layer=%s "
+                    "status=no_child",
+                    wave.pp_rank, wave.layer,
+                )
                 continue
             info["pending"].discard(wave.wave_id)
             info["inflight"].add(wave.wave_id)
-            self._register_release_wave_task(parent, wave)
             graphs.append(wave.graph)
         if not graphs:
             return
@@ -2507,6 +2518,10 @@ class KVTaskEngine(KVTaskManager):
             [getattr(next(iter(graph._op_map.values())), "layer_id", None)
              for graph in graphs if graph._op_map],
         )
+        for wave in ready:
+            if parent._pp_release_children.get(wave.pp_rank) is None:
+                continue
+            self._register_release_wave_task(parent, wave)
         try:
             for transfer_handle in self.transfer_handles:
                 transfer_handle.submit_batch(graphs)
@@ -2693,6 +2708,56 @@ class KVTaskEngine(KVTaskManager):
                 ready, failed_waves = parent._pp_release_gate.complete_key(key, failed=failed)
                 self._account_pp_release(parent, ready, failed_waves)
         parent.op_callback_dict.update(wrapped)
+        parent._mamba_staging_keys = {
+            op_id: staging_release_key(op)
+            for op_id, op in parent.graph._op_map.items()
+            if op.transfer_type in (TransferType.DISK2H, TransferType.REMOTE2H)
+        }
+
+    def _note_prefetch_read_completion(self, task, completed_op) -> None:
+        """Open the per-layer gate from the read completion itself.
+
+        The chained callback is easy to miss: the op id on the completion can
+        fail the dict lookup, or the callback can run before any wave exists.
+        The staging-key map is fixed when the gate is armed.
+        """
+        gate = getattr(task, "_pp_release_gate", None)
+        keys = getattr(task, "_mamba_staging_keys", None)
+        if gate is None or not keys:
+            return
+        op_id = completed_op.op_id
+        key = keys.get(op_id)
+        if key is None and hasattr(op_id, "__int__"):
+            key = keys.get(int(op_id))
+        if key is None:
+            kind = getattr(completed_op, "transfer_type", None)
+            kind = getattr(kind, "value", kind)
+            if kind in ("DISK2H", "REMOTE2H"):
+                flexkv_logger.info(
+                    "[FlexKV-Mamba] mamba_release_key task=%s op=%s key=missing type=%s",
+                    task.task_id, op_id, kind,
+                )
+            return
+        from flexkv.cache.mamba_pipeline import staging_op_failed
+        graph_op = getattr(getattr(task, "graph", None), "_op_map", {}).get(op_id)
+        if graph_op is None and hasattr(op_id, "__int__"):
+            graph_op = getattr(getattr(task, "graph", None), "_op_map", {}).get(int(op_id))
+        expects = False
+        if graph_op is not None:
+            expects = (
+                graph_op.mooncake_store_block_hashes is not None
+                or graph_op.mooncake_store_swa_block_hashes is not None)
+        failed = staging_op_failed(completed_op, expects_bitmap=expects)
+        # A false failure sticks in the gate and drops every layer that needs
+        # this read, including a full-only layer whose eventfd never posts.
+        if not failed and key in gate.failed:
+            gate.failed.discard(key)
+        flexkv_logger.info(
+            "[FlexKV-Mamba] mamba_release_key task=%s op=%s key=%s failed=%s",
+            task.task_id, op_id, key, failed,
+        )
+        ready, failed_waves = gate.complete_key(key, failed=failed)
+        self._account_pp_release(task, ready, failed_waves)
 
     def _open_prefetch_release_keys(self, parent) -> None:
         """Release H2D for reads that already finished.
