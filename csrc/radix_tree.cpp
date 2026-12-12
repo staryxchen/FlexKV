@@ -454,7 +454,8 @@ CRadixTreeIndex::detach_leaf_collect(CRadixNode *node,
 CRadixNode *CRadixTreeIndex::cascade_delete_tombstone_leaves(
     CRadixNode *parent, std::vector<int64_t> &out_blocks,
     std::vector<int64_t> *out_hashes) {
-  if (parent != nullptr && parent->is_leaf() && !is_root(parent)) {
+  if (parent != nullptr && parent->is_leaf() && !is_root(parent) &&
+      !parent->get_leaf_state()) {
     add_leaf(parent);
   }
   while (parent != nullptr && !is_root(parent) && parent->is_leaf() &&
@@ -463,11 +464,115 @@ CRadixNode *CRadixTreeIndex::cascade_delete_tombstone_leaves(
     CRadixNode *grandparent = parent->get_parent();
     parent = detach_leaf_collect(parent, out_blocks, out_hashes);
     parent = grandparent;
-    if (parent != nullptr && parent->is_leaf() && !is_root(parent)) {
+    if (parent != nullptr && parent->is_leaf() && !is_root(parent) &&
+        !parent->get_leaf_state()) {
       add_leaf(parent);
     }
   }
   return parent;
+}
+
+namespace {
+
+std::vector<CRadixNode *> copy_children(CRadixNode *node) {
+  std::vector<CRadixNode *> kids;
+  kids.reserve(static_cast<size_t>(node->get_num_children()));
+  node->for_each_child([&](HashType, CRadixNode *child) { kids.push_back(child); });
+  return kids;
+}
+
+}  // namespace
+
+void CRadixTreeIndex::note_mamba_parent_leaf(CRadixNode *parent) {
+  if (parent != nullptr && !is_root(parent) && parent->is_leaf() &&
+      !parent->get_leaf_state()) {
+    add_leaf(parent);
+  }
+}
+
+void CRadixTreeIndex::detach_mamba_tail_node(CRadixNode *node,
+                                             std::vector<int64_t> &out_blocks) {
+  assert(node->is_leaf());
+  assert(!node->has_mamba());
+  assert(!node->has_swa());
+  assert(!node->in_use());
+  CRadixNode *parent = node->get_parent();
+  if (!node->get_leaf_state()) {
+    add_leaf(node);
+  }
+  detach_leaf_collect(node, out_blocks, nullptr);
+  note_mamba_parent_leaf(parent);
+}
+
+bool CRadixTreeIndex::prune_unreachable_full(CRadixNode *root, bool keep_root,
+                                             std::vector<int64_t> &out_blocks) {
+  if (root == nullptr) {
+    return false;
+  }
+  // Explicit post-order: children are pushed after the "emit" marker, so they
+  // are processed first. One visit per node.
+  std::vector<CRadixNode *> order;
+  std::vector<std::pair<CRadixNode *, bool>> stack;
+  stack.emplace_back(root, false);
+  while (!stack.empty()) {
+    CRadixNode *node = stack.back().first;
+    bool seen = stack.back().second;
+    stack.pop_back();
+    if (seen) {
+      order.push_back(node);
+      continue;
+    }
+    stack.emplace_back(node, true);
+    for (CRadixNode *child : copy_children(node)) {
+      stack.emplace_back(child, false);
+    }
+  }
+
+  std::unordered_map<CRadixNode *, bool> keep;
+  keep.reserve(order.size());
+  for (CRadixNode *node : order) {
+    bool child_keep = false;
+    for (CRadixNode *child : copy_children(node)) {
+      auto found = keep.find(child);
+      if (found != keep.end() && found->second) {
+        child_keep = true;
+        break;
+      }
+    }
+    keep[node] = node->has_mamba() || node->in_use() || node->has_swa() || child_keep;
+  }
+  if (keep_root) {
+    keep[root] = true;
+  }
+  bool root_deleted = false;
+  for (CRadixNode *node : order) {
+    if (keep[node] || node->get_parent() == nullptr) {
+      continue;
+    }
+    bool deleting_root = node == root;
+    detach_mamba_tail_node(node, out_blocks);
+    if (deleting_root) {
+      root_deleted = true;
+    }
+  }
+  return root_deleted;
+}
+
+void CRadixTreeIndex::reclaim_unreachable_full_tail(
+    CRadixNode *node, std::vector<int64_t> &out_blocks) {
+  // `node` already lost its checkpoint. Keep it when it is still the path to
+  // a deeper checkpoint, a pin, or a SWA window (fork ancestors stay).
+  // Do not touch `node` after prune: a deleted node has been freed.
+  CRadixNode *parent = node->get_parent();
+  bool deleted = prune_unreachable_full(node, false, out_blocks);
+  if (!deleted) {
+    return;
+  }
+  CRadixNode *survivor =
+      cascade_delete_tombstone_leaves(parent, out_blocks, nullptr);
+  if (survivor != nullptr) {
+    prune_unreachable_full(survivor, true, out_blocks);
+  }
 }
 
 int CRadixTreeIndex::evict(torch::Tensor &evicted_blocks, int num_evicted) {
@@ -632,11 +737,17 @@ int CRadixTreeIndex::evict_mamba(torch::Tensor &evicted_full_blocks,
     }
     assert(x->has_mamba()); // nodes on the Mamba-LRU always carry a live slot
     if (!x->is_leaf()) {
-      // Internal node: drop Mamba only, keep Full KV.
+      // Internal node: drop Mamba. Full KV stays unless the opt-in tail
+      // reclaim decides these pages can no longer resume a linear layer.
       record_freed_mamba_slot(x); // also unlinks from Mamba-LRU
       num_mamba_freed++;
-    } else if (x->get_lock_cnt() > 0 || x->get_swa_lock_ref() > 0) {
-      // Leaf whose Full is still locked: drop Mamba only.
+      if (mamba_release_unreachable_full_tail_) {
+        reclaim_unreachable_full_tail(x, freed_full);
+      }
+    } else if (x->get_lock_cnt() > 0 || x->get_swa_lock_ref() > 0 ||
+               (mamba_release_unreachable_full_tail_ && x->has_swa())) {
+      // Leaf whose Full or SWA window is still needed: drop Mamba only.
+      // A live SWA window counts only when tail release is on.
       record_freed_mamba_slot(x);
       num_mamba_freed++;
     } else {
@@ -644,7 +755,13 @@ int CRadixTreeIndex::evict_mamba(torch::Tensor &evicted_full_blocks,
       // the resulting tombstone leaves (I2) via the shared helper.
       num_mamba_freed++;
       CRadixNode *parent = detach_leaf_collect(x, freed_full, nullptr);
-      cascade_delete_tombstone_leaves(parent, freed_full, nullptr);
+      CRadixNode *survivor =
+          cascade_delete_tombstone_leaves(parent, freed_full, nullptr);
+      if (mamba_release_unreachable_full_tail_ && survivor != nullptr) {
+        // Same as Python _release_mamba_side_tails: keep the survivor, drop
+        // children no surviving checkpoint, pin, or SWA window needs.
+        prune_unreachable_full(survivor, true, freed_full);
+      }
     }
   }
 

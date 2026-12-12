@@ -4,8 +4,10 @@ Run with ``python3 tests/test_mamba_lookup_prefetch_cpu.py``. The modules are
 the real sources, loaded the same way as ``test_mamba_cache_cpu.py`` so this
 does not import PyTorch.
 """
+import ast
 import dataclasses
 import json
+import math
 import os
 import types
 import unittest
@@ -61,11 +63,19 @@ def _load_config():
     ENV["torch"] = types.SimpleNamespace(
         dtype=object, bfloat16=object(), float16=object(), float32=object(),
         uint8=object(), int8=object())
+    ENV["math"] = math
+    pipeline = ast.parse((cpu_spec.ROOT / "flexkv/cache/mamba_pipeline.py").read_text())
+    pipeline = cpu_spec._StripImports().visit(pipeline)
+    pipeline.body.insert(0, ast.ImportFrom(
+        module="__future__", names=[ast.alias(name="annotations")], level=0))
+    ast.fix_missing_locations(pipeline)
+    exec(compile(pipeline, str(cpu_spec.ROOT / "flexkv/cache/mamba_pipeline.py"), "exec"), ENV)
     cpu_spec._load("flexkv/common/config.py", ENV, {
         "LayerGroupSpec", "MambaPoolConfig", "CacheConfig", "UserConfig",
         "ModelConfig", "RankInfo", "parse_path_list",
         "load_user_config_from_file", "load_user_config_from_env",
         "_apply_mamba_checkpoint_env_overrides",
+        "apply_explicit_mamba_env_overrides", "_parse_mamba_env_bool",
         "update_default_config_from_user_config",
         "block_size_in_bytes_for_cache", "convert_to_block_num",
     })

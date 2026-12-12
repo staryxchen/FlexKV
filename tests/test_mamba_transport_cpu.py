@@ -118,6 +118,8 @@ def environment():
         "LayerGroupSpec", "LayerMemberMap", "build_layer_member_map", "is_multi_group",
         "ModelConfig", "MambaPoolConfig", "CacheConfig", "configure_mamba_pool",
         "apply_mamba_transfer_knobs", "parse_mamba_knob_env", "_mamba_knob_env",
+        "mamba_demand_slot_count", "align_mamba_tier_slots", "_ceil_scaled_slots",
+        "apply_explicit_mamba_env_overrides", "_parse_mamba_env_bool",
         "block_size_in_bytes_for_cache", "recompute_cache_block_counts"})
     load("flexkv/common/pool.py", env, {"PoolId", "PoolEndpoint"})
     load("flexkv/common/transfer.py", env)
@@ -239,6 +241,7 @@ class MambaUserConfigTests(unittest.TestCase):
         env["flexkv_logger"] = MagicMock()
         load("flexkv/common/config.py", env, {"UserConfig", "load_user_config_from_file",
             "_apply_mamba_checkpoint_env_overrides",
+            "apply_explicit_mamba_env_overrides", "_parse_mamba_env_bool",
             "parse_path_list", "convert_to_block_num", "update_default_config_from_user_config",
             "mamba_config_from_user_dict", "apply_mamba_transfer_knobs",
             "parse_mamba_knob_env", "_mamba_knob_env", "MambaPoolConfig"})

@@ -5678,13 +5678,19 @@ class FlexKVConnector:
             self.rank_info = replace(self.rank_info, model_config=model_config)
 
         old_cpu_blocks = self.cache_config.num_cpu_blocks
-        if not recompute_cache_block_counts(self.model_config, self.cache_config):
+        changed = recompute_cache_block_counts(self.model_config, self.cache_config)
+        baseline = getattr(self.cache_config, "_gb_estimated_num_cpu_blocks", None)
+        final_cpu = self.cache_config.num_cpu_blocks
+        # configure_mamba_pool may already have replaced the GB estimate, in
+        # which case recompute is idempotent and would otherwise stay silent.
+        capacity_moved = changed or (baseline is not None and baseline != final_cpu)
+        if not capacity_moved:
             return
         logger.info(
             "[FlexKV] recomputed cache capacity for %d groups: %s -> %s CPU blocks",
-            len(self.model_config.layer_groups),
-            old_cpu_blocks,
-            self.cache_config.num_cpu_blocks,
+            len(self.model_config.layer_groups or []),
+            baseline if baseline is not None else old_cpu_blocks,
+            final_cpu,
         )
         for attr in ("num_cpu_blocks", "num_ssd_blocks", "num_remote_blocks"):
             value = getattr(self.cache_config, attr, None)

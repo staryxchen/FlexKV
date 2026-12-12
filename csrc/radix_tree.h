@@ -387,6 +387,12 @@ protected:
   // no gate (it only runs when the Mamba-LRU is non-empty, i.e. Mamba is enabled).
   bool mamba_enabled_ = false;
 
+  // Opt-in. When set, evict_mamba also releases Full pages that sit strictly
+  // deeper than every surviving checkpoint. Default false keeps the historical
+  // "drop the slot, keep Full" policy. Fork ancestors of a live checkpoint and
+  // any pinned or SWA node stay. Sticky across reset (deployment choice).
+  bool mamba_release_unreachable_full_tail_ = false;
+
   // Detach a leaf node: remove it from its parent, collect its full physical
   // blocks into out_blocks (+ hashes into out_hashes when non-null), free any
   // SWA slot, and unlink it from leaf_list / node_list. Returns the parent.
@@ -404,6 +410,17 @@ protected:
   CRadixNode *cascade_delete_tombstone_leaves(CRadixNode *parent,
                                               std::vector<int64_t> &out_blocks,
                                               std::vector<int64_t> *out_hashes);
+
+  // Coordinated Mamba/Full eviction. Python RadixTreeIndex is the spec.
+  // Iterative post-order: a long chain must not recurse, and each node is
+  // visited once.
+  void note_mamba_parent_leaf(CRadixNode *parent);
+  void detach_mamba_tail_node(CRadixNode *node, std::vector<int64_t> &out_blocks);
+  // Returns true when ``root`` itself was deleted.
+  bool prune_unreachable_full(CRadixNode *root, bool keep_root,
+                              std::vector<int64_t> &out_blocks);
+  void reclaim_unreachable_full_tail(CRadixNode *node,
+                                     std::vector<int64_t> &out_blocks);
 
   // Validate a caller-supplied match anchor before any split, allocation, or
   // child-map mutation. A conflict raises std::runtime_error; ownership of the
@@ -644,6 +661,10 @@ public:
 
   // Mount an Mamba slot on node's trailing page (store side). Caller guarantees
   // node's LAST page is the target window (split first if not — see I0).
+  void set_mamba_release_unreachable_full_tail(bool enabled) {
+    mamba_release_unreachable_full_tail_ = enabled;
+  }
+
   void set_mamba(CRadixNode *node, int slot) {
     assert(node != root);
     int old = node->get_mamba_host_slot();

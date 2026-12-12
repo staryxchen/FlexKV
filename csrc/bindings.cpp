@@ -1006,6 +1006,9 @@ PYBIND11_MODULE(c_ext, m) {
            py::call_guard<py::gil_scoped_release>())
       .def("prune_mamba_path", &flexkv::CRadixTreeIndex::prune_mamba_path,
            py::arg("node"), py::arg("cap"))
+      .def("set_mamba_release_unreachable_full_tail",
+           &flexkv::CRadixTreeIndex::set_mamba_release_unreachable_full_tail,
+           py::arg("enabled"))
       .def("drain_freed_swa_slots",
            &flexkv::CRadixTreeIndex::drain_freed_swa_slots)
       // ===== SWA node-mount: store-side mount + SWA-only eviction =====
