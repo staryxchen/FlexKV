@@ -212,6 +212,44 @@ class DemandMathTests(unittest.TestCase):
         self.assertFalse(CFG["recompute_cache_block_counts"](_groups()[0], demand))
         self.assertEqual(demand.mamba.num_cpu_slots, 8)
 
+    def test_positive_byte_delta_raises_num_cpu_blocks_the_engine_uses(self):
+        """The GB->blocks estimate is not the live pool once demand returns bytes."""
+        ratio = _configure({})
+        model, groups = _groups()
+        full_bytes = CFG["block_size_in_bytes_for_cache"](model, ratio)
+        budget_blocks = (1024 ** 2) // full_bytes
+        cache = _cache({
+            "demand_slots": True,
+            "num_active_sessions": 1,
+            "snapshots_per_path": 1,
+        })
+        cache.num_cpu_blocks = budget_blocks
+        cache._gb_estimated_num_cpu_blocks = budget_blocks
+        CFG["flexkv_logger"] = _Log()
+        CFG["configure_mamba_pool"](model, cache, groups)
+
+        delta = ((ratio.mamba.num_cpu_slots - cache.mamba.num_cpu_slots)
+                 * cache.mamba.snapshot_bytes)
+        self.assertGreater(delta, 0)
+        self.assertEqual(cache.mamba.num_cpu_slots, 1)
+        self.assertGreater(cache.num_cpu_blocks, ratio.num_cpu_blocks)
+        self.assertEqual(
+            (cache.num_cpu_blocks - ratio.num_cpu_blocks) * full_bytes, delta)
+        self.assertLess(cache.num_cpu_blocks, budget_blocks)
+        self.assertTrue(any(
+            f"num_cpu_blocks {budget_blocks} -> {cache.num_cpu_blocks}" in line
+            for line in CFG["flexkv_logger"].lines))
+        self.assertTrue(any(
+            "Mamba capacity applied" in line for line in CFG["flexkv_logger"].lines))
+        self.assertFalse(CFG["recompute_cache_block_counts"](model, cache))
+        self.assertEqual(cache.num_cpu_blocks, (1024 ** 2 - cache.mamba.snapshot_bytes) // full_bytes)
+
+        engine = TREE.ENV["CacheEngine"](
+            TREE.ENV["DeviceType"].CPU, cache.num_cpu_blocks, TPB, 0.1,
+            mamba_config=cache.mamba)
+        self.assertEqual(engine.mempool.num_total_blocks, cache.num_cpu_blocks)
+        self.assertGreater(engine.mempool.num_total_blocks, ratio.num_cpu_blocks)
+
     def test_demand_clamps_when_sessions_exceed_the_budget(self):
         demand = _configure({
             "demand_slots": True, "num_active_sessions": 100000, "snapshots_per_path": 1,
@@ -610,6 +648,80 @@ class CoordinatedEvictionTests(unittest.TestCase):
         self.assertEqual(ssd.mamba_pool.num_used, 1)
         self.assertEqual(cpu.index.match_prefix(TREE.seq(range(6))).mamba_hit_blocks, 1)
         self.assertEqual(ssd.index.match_prefix(TREE.seq(range(6))).num_matched_blocks, 3)
+
+
+def _host_register_selector():
+    env = {}
+    _load("flexkv/transfer/workers/cpu_ssd.py", env, {"select_host_register_device"})
+    return env["select_host_register_device"]
+
+
+SELECT_HOST_REGISTER_DEVICE = _host_register_selector()
+
+
+class HostRegisterDeviceTests(unittest.TestCase):
+    """SSD workers must not pin until a CUDA context can be created.
+
+    Under PP=8, GPU0 is already full of stage-0 weights. ``cudaHostRegister``
+    with no bound device creates that context on cuda:0 and OOMs. The selector
+    tries a configured device, then 0..count-1, and keeps the first success.
+    """
+
+    def test_preferred_device_is_used_when_its_context_succeeds(self):
+        seen = []
+
+        def probe(index):
+            seen.append(index)
+
+        chosen = SELECT_HOST_REGISTER_DEVICE(8, probe, preferred=1)
+        self.assertEqual(chosen, 1)
+        self.assertEqual(seen, [1])
+
+    def test_oom_on_gpu0_falls_back_to_the_next_device(self):
+        seen = []
+
+        def probe(index):
+            seen.append(index)
+            if index == 0:
+                raise RuntimeError("cudaErrorMemoryAllocation")
+
+        self.assertEqual(SELECT_HOST_REGISTER_DEVICE(8, probe), 1)
+        self.assertEqual(seen, [0, 1])
+
+    def test_preferred_oom_continues_across_the_remaining_devices(self):
+        def probe(index):
+            if index in (0, 3):
+                raise RuntimeError("cudaErrorMemoryAllocation")
+
+        self.assertEqual(SELECT_HOST_REGISTER_DEVICE(4, probe, preferred="3"), 1)
+
+    def test_every_device_oom_names_the_failures(self):
+        def probe(index):
+            raise RuntimeError(f"oom {index}")
+
+        with self.assertRaisesRegex(RuntimeError, "cuda:0: oom 0"):
+            SELECT_HOST_REGISTER_DEVICE(2, probe)
+
+    def test_preferred_outside_the_device_range_is_rejected(self):
+        def probe(index):
+            raise AssertionError(f"probed {index}")
+
+        with self.assertRaisesRegex(ValueError, "outside"):
+            SELECT_HOST_REGISTER_DEVICE(4, probe, preferred=7)
+
+    def test_no_devices_is_rejected_before_probing(self):
+        def probe(index):
+            raise AssertionError(f"probed {index}")
+
+        with self.assertRaisesRegex(RuntimeError, "at least one CUDA device"):
+            SELECT_HOST_REGISTER_DEVICE(0, probe)
+
+    def test_ssd_worker_binds_before_it_pins(self):
+        text = (ROOT / "flexkv/transfer/workers/cpu_ssd.py").read_text()
+        init = text.split("def __init__", 1)[1].split("def _bind_cuda_before_host_pin", 1)[0]
+        self.assertLess(
+            init.index("self._bind_cuda_before_host_pin()"),
+            init.index("self._pin_op_buffer()"))
 
 
 if __name__ == "__main__":

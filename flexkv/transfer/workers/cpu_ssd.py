@@ -5,6 +5,7 @@ Native engine is io_uring (``c_ext.SSDIOCTX`` + ``transfer_kv_blocks_ssd``); a
 """
 
 import logging
+import os
 import time
 from dataclasses import replace
 from multiprocessing.connection import Connection
@@ -48,6 +49,42 @@ _SSD_THREADS_PER_RUN = 1
 _SSD_THREADS_SCATTERED = 32
 
 
+def select_host_register_device(device_count, probe, preferred=None):
+    """Pick a CUDA device that can create a context before ``cudaHostRegister``.
+
+    ``probe(index)`` binds that device and raises if the context cannot be
+    created (GPU0 is often already full of PP stage-0 weights). ``preferred``
+    is tried first when it is set; every other device in ``0 .. count-1`` is
+    the fallback. The first probe that returns selects that device.
+    """
+    if type(device_count) is not int or device_count <= 0:
+        raise RuntimeError(
+            "SSD host pin needs at least one CUDA device, "
+            f"got device_count={device_count!r}"
+        )
+    order = []
+    if preferred is not None:
+        preferred = int(preferred)
+        if preferred < 0 or preferred >= device_count:
+            raise ValueError(
+                f"SSD CUDA device {preferred} is outside 0..{device_count - 1}"
+            )
+        order.append(preferred)
+    order.extend(index for index in range(device_count) if index not in order)
+    errors = []
+    for index in order:
+        try:
+            probe(index)
+        except Exception as exc:
+            errors.append(f"cuda:{index}: {exc}")
+            continue
+        return index
+    raise RuntimeError(
+        "no CUDA device could be bound before SSD host pin; "
+        + "; ".join(errors)
+    )
+
+
 def partition_contiguous_ssd_runs(
     ssd_block_ids: torch.Tensor,
     cpu_block_ids: torch.Tensor,
@@ -86,6 +123,11 @@ class CPUSSDDiskTransferWorker(TransferWorkerBase):
                  tp_group_size: int = 1,
                  force_multi_group: bool = False):
         super().__init__(worker_id, transfer_conn, finished_ops_queue, op_buffer_tensor)
+        # cudaHostRegister creates a context on the default device (GPU0) if
+        # this process has not bound one. Under PP that GPU is already full
+        # of stage-0 weights, so set_device / the pin OOMs. Bind a device
+        # that can take a context first.
+        self._bind_cuda_before_host_pin()
         self._pin_op_buffer()
         cpu_blocks = materialize_worker_tensor(cpu_blocks)
         self.ssd_files = ssd_files
@@ -163,6 +205,34 @@ class CPUSSDDiskTransferWorker(TransferWorkerBase):
         self._compressor = compressor or NullCompressionStrategy()
         self._compressor.attach(self)
         self._attach_backend(backend, self._build_geometry())
+
+    def _bind_cuda_before_host_pin(self) -> None:
+        """Bind a CUDA context that can be created, then pin host memory.
+
+        CPU-only tests have no ``torch.cuda``. A missing or unavailable CUDA
+        runtime leaves the historical pin path unchanged.
+        """
+        cuda = getattr(torch, "cuda", None)
+        is_available = getattr(cuda, "is_available", None)
+        if cuda is None or not callable(is_available) or not is_available():
+            return
+        preferred = os.environ.get("FLEXKV_SSD_WORKER_CUDA_DEVICE")
+        if preferred is not None and preferred.strip() == "":
+            preferred = None
+
+        def probe(index: int) -> None:
+            torch.cuda.set_device(index)
+
+        chosen = select_host_register_device(
+            int(cuda.device_count()), probe, preferred)
+        binder = getattr(self, "_ensure_cuda_device", None)
+        if callable(binder):
+            binder(chosen)
+        else:
+            torch.cuda.set_device(chosen)
+        flexkv_logger.info(
+            f"[worker {self.worker_id}] SSD host pin bound to cuda:{chosen}"
+        )
 
     def _build_geometry(self) -> EdgeGeometry:
         """This edge, in the terms every CPU<->SSD engine reads it in.

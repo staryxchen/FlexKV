@@ -812,6 +812,9 @@ class MambaPoolConfig:
     num_active_sessions: int = 0
     device_pool_slots: int = 0
     device_pool_factor: float = 1.0
+    # Checkpoints kept on one path. 1 covers a pure continuation (the request
+    # end). A fork point plus that end needs 2; with only one slot the older
+    # fork checkpoint is the one LRU drops when the tail is stored.
     snapshots_per_path: int = 1
     # Opt-in. Evicting a checkpoint also frees Full pages deeper than every
     # surviving checkpoint. False keeps those pages.
@@ -1873,7 +1876,16 @@ def configure_mamba_pool(
         cfg.pp_stage_group_counts = tuple(stage_counts)
     cache_config.mamba = cfg
     cache_config.enable_mamba_transfer = True
+    previous_cpu_blocks = cache_config.num_cpu_blocks
     cache_config.num_cpu_blocks = full_blocks
+    if previous_cpu_blocks != full_blocks:
+        # The GB->blocks line is the pre-Mamba estimate. This is the count the
+        # radix mempool and the host layout both have to use.
+        flexkv_logger.info(
+            f"[CacheConfig] Mamba capacity applied: num_cpu_blocks "
+            f"{previous_cpu_blocks} -> {full_blocks} "
+            f"(cpu_slots={slots}, snapshot_bytes={snapshot_bytes})"
+        )
     cache_config.num_ssd_blocks = ssd_blocks
     cache_config.num_remote_blocks = remote_blocks
     cache_config.remote_cache_path = remote_paths
@@ -2018,6 +2030,9 @@ def update_default_config_from_user_config(rank_info: RankInfo,
         convert_to_block_num(user_config.cpu_cache_gb, block_size_in_bytes)
         // capacity_divisor
     )
+    # Kept so a later Mamba carve can log the real block count against this
+    # estimate. Demand sizing replaces it; this value is not the live pool.
+    cache_config._gb_estimated_num_cpu_blocks = cache_config.num_cpu_blocks
     cache_config.num_ssd_blocks = (
         convert_to_block_num(user_config.ssd_cache_gb, block_size_in_bytes)
         // capacity_divisor
