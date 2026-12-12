@@ -253,6 +253,41 @@ class CommittedPrefix:
             raise ValueError("checkpoint cannot extend past the Full prefix")
 
 
+@dataclass(frozen=True)
+class PrefetchLaunchPlan:
+    """What launch should copy, decided without blocking the caller.
+
+    ``wait_for_reads`` means the snapshot is still the plan: H2D for each
+    side starts when that side's read completes. Otherwise ``blocks`` is the
+    prefix already on the host, which may be only the CPU checkpoint.
+    """
+
+    blocks: int
+    wait_for_reads: bool
+    committed: CommittedPrefix
+
+
+def plan_prefetch_launch(session: Any) -> PrefetchLaunchPlan:
+    """Poll once, then choose the restore length launch may use.
+
+    ``wait_complete`` does not give up the lookup while its reads are still
+    running. ``timeout`` and ``best_effort`` commit whatever is staged now,
+    including a retreat to the CPU checkpoint.
+    """
+    session.poll(event="demand")
+    committed = session.commit()
+    reads_inflight = bool(getattr(session, "submitted", False) and getattr(session, "outstanding", ()))
+    wait = (
+        session.config.prefetch_policy == "wait_complete"
+        and session.progress.stop_reason is None
+        and not session.progress.failed
+        and reads_inflight
+        and not session.keeps_snapshot(committed)
+    )
+    blocks = int(session.lookup.mamba_blocks) if wait else int(committed.mamba_blocks)
+    return PrefetchLaunchPlan(blocks=blocks, wait_for_reads=wait, committed=committed)
+
+
 def commit_prefix(lookup: MambaLookup, progress: StagingProgress) -> CommittedPrefix:
     """Choose the prefix that is actually on the host.
 
@@ -460,6 +495,10 @@ class MambaPrefetchSession:
         self.outstanding.discard(int(op_id))
         if self._reclaim_pending and not self.outstanding:
             self._reclaim_now(self._pending_commit)
+            hook = getattr(self, "_after_reclaim", None)
+            if hook is not None:
+                self._after_reclaim = None
+                hook()
 
     def release_uncommitted(self, committed: Optional[CommittedPrefix] = None) -> CommittedPrefix:
         """Free host blocks and the staging slot this commit does not keep.

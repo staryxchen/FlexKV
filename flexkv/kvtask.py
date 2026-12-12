@@ -1198,8 +1198,15 @@ class KVTaskManager:
         if session is None:
             task.mamba_prefetch_hold = False
             return
-        session.poll(event="demand")
-        committed = session.commit()
+        from flexkv.cache.mamba_pipeline import plan_prefetch_launch
+        plan = plan_prefetch_launch(session)
+        self._log_mamba_prefetch_commit(task, session, plan)
+        # The snapshot is still arriving. Leave the in-flight reads on the
+        # task and let launch gate each H2D on its own producer.
+        if plan.wait_for_reads or session.keeps_snapshot(plan.committed):
+            task._mamba_pp_gate_h2d = True
+            return
+        committed = plan.committed
         agreed = getattr(task, "mamba_agreed_blocks", None)
         if agreed is not None:
             committed = clamp_commit_to_agreed(session.lookup, committed, agreed)
@@ -2307,7 +2314,10 @@ class KVTaskEngine(KVTaskManager):
 
         all_get = all(self.tasks[tid].task_type == TaskType.GET for tid in task_ids)
         all_put = all(self.tasks[tid].task_type == TaskType.PUT for tid in task_ids)
-        if (len(task_ids) > 1 or layerwise_transfer) and as_batch and (all_get or all_put):
+        held_prefetch = any(
+            getattr(self.tasks[tid], "mamba_prefetch_hold", False) for tid in task_ids)
+        pp_size = int(getattr(self.model_config, "pp_size", 1) or 1)
+        if (len(task_ids) > 1 or layerwise_transfer) and as_batch and (all_get or all_put) and not held_prefetch:
             if batch_id == -1:
                 batch_id = self._gen_task_id()
             if layerwise_transfer:
@@ -2327,6 +2337,19 @@ class KVTaskEngine(KVTaskManager):
         else:
             transfer_graphs = []
             for task_id in task_ids:
+                task = self.tasks[task_id]
+                if getattr(task, "mamba_prefetch_hold", False):
+                    # The DISK2H/REMOTE2H graph was submitted at lookup. A
+                    # second submit would race the host buffer. PP>1 launches
+                    # from launch_pp_stage_load; a single rank restores here.
+                    if pp_size <= 1:
+                        self.launch_pp_stage_load(
+                            task_id, 0, np.asarray(task.slot_mapping),
+                            mamba_slot_mapping=getattr(task, "mamba_slot_mapping", None),
+                            layerwise_transfer=layerwise_transfer,
+                            counter_id=counter_id,
+                        )
+                    continue
                 transfer_graph = self.check_task_ready(task_id)
                 if transfer_graph is not None and transfer_graph.num_ops > 0:
                     if all_put and not as_batch:
@@ -2543,6 +2566,209 @@ class KVTaskEngine(KVTaskManager):
         if child.task_id in self.tasks:
             self._mark_completed(child.task_id)
 
+    def _log_mamba_prefetch_commit(self, task, session, plan) -> None:
+        if getattr(task, "_mamba_prefetch_commit_logged", False):
+            return
+        task._mamba_prefetch_commit_logged = True
+        keep = bool(session.keeps_snapshot(plan.committed))
+        retreat = "none" if plan.wait_for_reads or keep else "cpu_checkpoint"
+        flexkv_logger.info(
+            "[FlexKV-Mamba] mamba_prefetch_commit task=%s policy=%s reason=%s "
+            "full=%s mamba=%s lookup_mamba=%s cpu_mamba=%s wait_reads=%s "
+            "keep_snapshot=%s retreat=%s",
+            task.task_id,
+            session.config.prefetch_policy,
+            plan.committed.reason,
+            plan.committed.full_blocks,
+            plan.committed.mamba_blocks,
+            session.lookup.mamba_blocks,
+            session.lookup.cpu_mamba_blocks,
+            plan.wait_for_reads,
+            keep,
+            retreat,
+        )
+
+    def _prepare_mamba_pp_prefetch(self, parent, slot_mapping) -> None:
+        """Decide whether PP stages copy the in-flight snapshot or the CPU checkpoint.
+
+        The host reads were submitted at lookup. This does not submit them again.
+        """
+        from flexkv.cache.mamba_pipeline import plan_prefetch_launch
+
+        session = getattr(parent, "mamba_prefetch_session", None)
+        if session is None:
+            parent.mamba_prefetch_hold = False
+            return
+        plan = plan_prefetch_launch(session)
+        self._log_mamba_prefetch_commit(parent, session, plan)
+        can_restore = bool(session.host_full_blocks) and session.reservation_slot is not None
+        if (plan.wait_for_reads or session.keeps_snapshot(plan.committed)) and can_restore:
+            parent._mamba_pp_gate_h2d = True
+            if getattr(parent, "_pp_staging_state", None) is None:
+                parent._pp_staging_state = "done"
+            self._chain_mamba_prefetch_release(parent)
+            self._arm_mamba_prefetch_release(parent)
+            return
+        committed_blocks = int(plan.committed.mamba_blocks)
+        if committed_blocks > 0:
+            old_callbacks = dict(parent.op_callback_dict or {})
+            old_graph = parent.graph
+            self._settle_mamba_prefetch(parent, slot_mapping)
+            if old_graph is not None and old_graph is not parent.graph:
+                self.graph_to_task[old_graph.graph_id] = parent.task_id
+                parent._mamba_prefetch_read_graph_id = old_graph.graph_id
+            parent.op_callback_dict.update(old_callbacks)
+        else:
+            self._replace_prefetch_graph_empty(parent)
+        # Disk completion must not finish the GET while stages are still
+        # draining, and it must not be launched a second time.
+        parent.mamba_prefetch_hold = True
+        parent._mamba_pp_gate_h2d = False
+        if getattr(parent, "_pp_staging_state", None) is None:
+            parent._pp_staging_state = "done"
+        self._arm_mamba_prefetch_release(parent)
+
+    def _replace_prefetch_graph_empty(self, parent) -> None:
+        old = parent.graph
+        old_callbacks = dict(parent.op_callback_dict or {})
+        empty = TransferOpGraph.create_empty_graph()
+        if old is not None:
+            self.graph_to_task[old.graph_id] = parent.task_id
+            parent._mamba_prefetch_read_graph_id = old.graph_id
+        parent.graph = empty
+        parent.op_callback_dict = old_callbacks
+
+    def _chain_mamba_prefetch_release(self, parent) -> None:
+        """Point the already-submitted read callbacks at the H2D release gate."""
+        if getattr(parent, "_mamba_release_chained", False):
+            return
+        from flexkv.cache.mamba_pipeline import LayerReleaseGate, staging_release_key
+        from flexkv.common.transfer import TransferType
+
+        parent._mamba_release_chained = True
+        if getattr(parent, "_pp_release_gate", None) is None:
+            parent._pp_release_gate = LayerReleaseGate()
+            parent._pp_release_keys = set()
+            parent._pp_release_children = {}
+        session = parent.mamba_prefetch_session
+        wrapped = {}
+        for op_id, op in list(parent.graph._op_map.items()):
+            if op.transfer_type not in (TransferType.DISK2H, TransferType.REMOTE2H):
+                continue
+            key = staging_release_key(op)
+            parent._pp_release_keys.add(key)
+            expects = (
+                op.mooncake_store_block_hashes is not None
+                or op.mooncake_store_swa_block_hashes is not None)
+            wrapped[op_id] = self._pp_release_op_callback(
+                parent, key, parent.op_callback_dict.get(op_id), expects_bitmap=expects)
+            if session.submitted and op_id not in session.outstanding:
+                failed = False
+                if key == "state":
+                    failed = not session.progress.state_ready
+                elif session.progress.failed and session.progress.staged_full_blocks <= 0:
+                    failed = True
+                ready, failed_waves = parent._pp_release_gate.complete_key(key, failed=failed)
+                self._account_pp_release(parent, ready, failed_waves)
+        parent.op_callback_dict.update(wrapped)
+
+    def _mamba_prefetch_h2d_graph(self, parent, pp_rank, slot_mapping, mamba_slot_mapping,
+                                  layerwise_transfer=False):
+        """H2D from the reserved host snapshot. Destinations are bound per stage."""
+        from flexkv.common.pool import PoolId
+        from flexkv.common.transfer import TransferOp, TransferType
+
+        session = parent.mamba_prefetch_session
+        graph = TransferOpGraph.create_empty_graph()
+        gpu = self.cache_engine.slot_mapping_to_block_ids(
+            np.asarray(slot_mapping), self.cache_config.tokens_per_block)
+        host = np.asarray(session.host_full_blocks, dtype=np.int64)
+        gpu = np.asarray(gpu, dtype=np.int64)
+        count = int(min(host.size, gpu.size))
+        dp_client_id = next((op.dp_client_id for op in parent.graph._op_map.values()), 0)
+        if count > 0:
+            graph.add_transfer_op(TransferOp(
+                graph_id=graph.graph_id,
+                transfer_type=TransferType.H2D,
+                src_block_ids=host[:count],
+                dst_block_ids=np.full(count, -1, dtype=np.int64),
+                dp_client_id=dp_client_id,
+                pool_id=PoolId.FULL_KV,
+                target_pp_rank=int(pp_rank),
+            ))
+        mamba_blocks = int(session.lookup.mamba_blocks)
+        state = False
+        if (session.reservation_slot is not None and mamba_slot_mapping is not None
+                and count >= mamba_blocks and mamba_blocks > 0):
+            graph.add_transfer_op(TransferOp(
+                graph_id=graph.graph_id,
+                transfer_type=TransferType.H2D,
+                src_block_ids=np.asarray([session.reservation_slot], dtype=np.int64),
+                dst_block_ids=np.full(1, -1, dtype=np.int64),
+                dp_client_id=dp_client_id,
+                pool_id=PoolId.MAMBA,
+                target_pp_rank=int(pp_rank),
+            ))
+            state = True
+        flexkv_logger.info(
+            "[FlexKV-Mamba] mamba_restore_h2d task=%s pp_rank=%s full_blocks=%s "
+            "state=%s layerwise=%s",
+            parent.task_id, int(pp_rank), count, state, bool(layerwise_transfer),
+        )
+        return graph
+
+    def _arm_mamba_prefetch_release(self, parent) -> None:
+        if getattr(parent, "_mamba_prefetch_release_armed", False):
+            return
+        parent._mamba_prefetch_release_armed = True
+        previous = parent.callback
+        session = getattr(parent, "mamba_prefetch_session", None)
+        read_id = getattr(parent, "_mamba_prefetch_read_graph_id", None)
+        engine = self
+
+        def _release(previous=previous, session=session, read_id=read_id):
+            try:
+                engine._release_mamba_prefetch_buffers(session)
+            finally:
+                if read_id is not None:
+                    current = engine.graph_to_task.get(read_id)
+                    if current == parent.task_id:
+                        engine.graph_to_task.pop(read_id, None)
+                if previous is not None:
+                    invoke_op_callback(previous)
+
+        parent.callback = _release
+
+    def _release_mamba_prefetch_buffers(self, session) -> None:
+        if session is None or getattr(session, "_pp_buffers_released", False):
+            return
+        session._pp_buffers_released = True
+        committed = session.commit()
+        keep = bool(session.keeps_snapshot(committed))
+
+        def _free_kept(session=session):
+            resources = getattr(session, "_resources", None)
+            planner = getattr(resources, "planner", None)
+            if planner is None:
+                return
+            cpu = planner.cpu_cache_engine
+            if session.reservation_slot is not None:
+                cpu._free_mamba_slot(session.reservation_slot)
+                session.reservation_slot = None
+            if session.reservation_blocks:
+                cpu.recycle(np.asarray(session.reservation_blocks, dtype=np.int64))
+                session.reservation_blocks = ()
+                session.host_full_blocks = ()
+
+        if session.outstanding:
+            if keep:
+                session._after_reclaim = _free_kept
+            session.release_uncommitted(committed)
+            return
+        session.release_uncommitted(committed)
+        if keep:
+            _free_kept()
+
     @on_runtime
     def launch_pp_stage_load(
         self,
@@ -2594,14 +2820,27 @@ class KVTaskEngine(KVTaskManager):
 
         # Validate and bind this stage before starting staging DMA or claiming
         # its place in the parent's drain barrier. Other stages need not exist yet.
+        h2d_source = parent.graph
+        if getattr(parent, "mamba_prefetch_hold", False):
+            if not getattr(parent, "_mamba_pp_prepared", False):
+                self._prepare_mamba_pp_prefetch(parent, np.asarray(slot_mapping))
+                parent._mamba_pp_prepared = True
+            if getattr(parent, "_mamba_pp_gate_h2d", False):
+                # Host reads are already submitted. This stage only contributes
+                # the H2D from those buffers, gated on each side's own read.
+                h2d_source = self._mamba_prefetch_h2d_graph(
+                    parent, pp_rank, slot_mapping, mamba_slot_mapping, layerwise_transfer)
+            else:
+                # A timeout or a kept CPU checkpoint replaced the read graph.
+                h2d_source = parent.graph
         stage_graph = TransferOpGraph.create_empty_graph()
         last_op_id = -1
         mamba_config = getattr(self.cache_config, "mamba", None)
         has_stage_mamba = not (
             mamba_config is not None and mamba_config.has_pp_stage_layout
             and not mamba_config.pp_stage_layer_groups(pp_rank))
-        for orig_op_id in parent.graph._gpu_transfer_op_id:
-            orig_op = parent.graph._op_map[orig_op_id]
+        for orig_op_id in h2d_source._gpu_transfer_op_id:
+            orig_op = h2d_source._op_map[orig_op_id]
             if orig_op.transfer_type != TransferType.H2D:
                 continue
             if orig_op.pool_id == PoolId.MAMBA and not has_stage_mamba:
@@ -2631,7 +2870,8 @@ class KVTaskEngine(KVTaskManager):
                 raise ValueError(f"Invalid Mamba slot mapping for pp_rank={pp_rank}")
         stage_graph.set_gpu_blocks(graph_ids, mamba_gpu_slots=mamba_slots)
         release_h2d = bool(getattr(
-            self.cache_config, "enable_mamba_layerwise_h2d_release", False))
+            self.cache_config, "enable_mamba_layerwise_h2d_release", False)) or bool(
+            getattr(parent, "_mamba_pp_gate_h2d", False))
         parent_staging = [
             op for op in parent.graph._op_map.values()
             if op.transfer_type in (TransferType.REMOTE2H, TransferType.DISK2H)

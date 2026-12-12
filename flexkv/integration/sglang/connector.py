@@ -1507,8 +1507,11 @@ class FlexKVConnector:
                     if session is None and getattr(task, "graph", None) is not None:
                         session = getattr(task.graph, "mamba_prefetch_session", None)
                 if session is not None:
-                    session.poll(event="demand")
-                    local_blocks = int(session.commit().mamba_blocks)
+                    from flexkv.cache.mamba_pipeline import plan_prefetch_launch
+                    # wait_complete keeps the lookup length while the reads
+                    # are in flight. timeout/best_effort commit now, which
+                    # may be only the CPU checkpoint.
+                    local_blocks = int(plan_prefetch_launch(session).blocks)
                 agreed_blocks = self.agree_mamba_restore_prefix(local_blocks)
                 if task is not None:
                     task.mamba_agreed_blocks = int(agreed_blocks)

@@ -602,6 +602,156 @@ class GateAndPPTests(unittest.TestCase):
         finally:
             flag.enable_layerwise_transfer = previous
 
+    def test_launch_plan_waits_for_reads_or_retreats_at_deadline(self):
+        Config = ENV["MambaPipelineConfig"]
+        Lookup = ENV["MambaLookup"]
+        Session = ENV["MambaPrefetchSession"]
+        plan_fn = ENV["plan_prefetch_launch"]
+        lookup = Lookup("ssd", 4, 4, 0, 0)
+        waiting = Session(
+            config=Config(lookup_prefetch_split=True, prefetch_policy="wait_complete"),
+            lookup=lookup, created=0.0, deadline=None, clock=lambda: 1.0,
+            submitted=True, outstanding={1},
+            host_full_blocks=(1, 2, 3, 4), reservation_slot=9,
+        )
+        plan = plan_fn(waiting)
+        self.assertTrue(plan.wait_for_reads)
+        self.assertEqual(plan.blocks, 4)
+        expired = Session(
+            config=Config(
+                lookup_prefetch_split=True, prefetch_policy="timeout", timeout_budget_s=0),
+            lookup=lookup, created=0.0, deadline=0.0, clock=lambda: 0.0,
+            submitted=True, outstanding={1},
+            host_full_blocks=(1, 2, 3, 4), reservation_slot=9,
+        )
+        plan = plan_fn(expired)
+        self.assertFalse(plan.wait_for_reads)
+        self.assertEqual(plan.blocks, 0)
+        self.assertEqual(plan.committed.reason, "deadline")
+        self.assertEqual(plan.committed.mamba_blocks, 0)
+
+    def _held_prefetch_engine(self, policy, deadline):
+        KVTask = ENV["KVTask"]
+        TaskStatus = ENV["TaskStatus"]
+        TaskType = ENV["TaskType"]
+        TransferOp = ENV["TransferOp"]
+        TransferType = ENV["TransferType"]
+        PoolId = ENV["PoolId"]
+        engine = ENV["KVTaskEngine"].__new__(ENV["KVTaskEngine"])
+        engine.model_config = types.SimpleNamespace(num_layers=2, pp_size=1, nnodes=1)
+        engine.cache_config = types.SimpleNamespace(
+            enable_cpu=True, tokens_per_block=2, num_cpu_blocks=8,
+            enable_mamba_layerwise_h2d_release=False,
+            mamba_release_num_layers=0,
+            mamba=types.SimpleNamespace(enabled=True, has_pp_stage_layout=False, layer_groups=[]))
+        engine.tasks = {}
+        engine.graph_to_task = {}
+        engine._pp_internal_task_id_counter = 1 << 29
+        submitted = []
+
+        class Handle:
+            @staticmethod
+            def submit_batch(graphs):
+                submitted.extend(graphs)
+
+            @staticmethod
+            def shutdown():
+                return None
+
+        engine.transfer_handles = [Handle()]
+        engine.cache_engine = types.SimpleNamespace(
+            slot_mapping_to_block_ids=lambda sm, tpb: np.asarray(sm, dtype=np.int64))
+        graph = ENV["TransferOpGraph"].create_empty_graph()
+        ops = [
+            TransferOp(graph_id=graph.graph_id, transfer_type=TransferType.DISK2H,
+                       src_block_ids=np.array([0, 1], dtype=np.int64),
+                       dst_block_ids=np.array([10, 11], dtype=np.int64),
+                       dp_client_id=0, pool_id=PoolId.FULL_KV),
+            TransferOp(graph_id=graph.graph_id, transfer_type=TransferType.DISK2H,
+                       src_block_ids=np.array([0], dtype=np.int64),
+                       dst_block_ids=np.array([3], dtype=np.int64),
+                       dp_client_id=0, pool_id=PoolId.MAMBA),
+        ]
+        for op in ops:
+            graph.add_transfer_op(op)
+        lookup = ENV["MambaLookup"]("ssd", 2, 2, 0, 0)
+        session = ENV["MambaPrefetchSession"](
+            config=ENV["MambaPipelineConfig"](
+                lookup_prefetch_split=True, prefetch_policy=policy, timeout_budget_s=0),
+            lookup=lookup, created=0.0, deadline=deadline, clock=lambda: 0.0,
+            submitted=True, outstanding={op.op_id for op in ops},
+            host_full_blocks=(10, 11), reservation_slot=3,
+        )
+        parent = KVTask(
+            task_id=5, task_type=TaskType.GET, task_end_op_id=-1,
+            task_end_op_finished=False, status=TaskStatus.UNREADY,
+            token_ids=np.zeros(4, dtype=np.int64),
+            slot_mapping=np.arange(2, dtype=np.int64),
+            token_mask=None, graph=graph,
+            return_mask=np.ones(4, dtype=bool),
+            callback=lambda: None,
+            op_callback_dict={})
+        parent.mamba_prefetch_hold = True
+        parent.mamba_prefetch_session = session
+        engine.tasks[5] = parent
+        engine.graph_to_task[graph.graph_id] = 5
+        return engine, parent, ops, submitted
+
+    def test_pp_prefetch_h2d_waits_for_its_own_read(self):
+        PoolId = ENV["PoolId"]
+        TransferType = ENV["TransferType"]
+        TaskStatus = ENV["TaskStatus"]
+        engine, parent, ops, submitted = self._held_prefetch_engine("wait_complete", None)
+        engine.launch_pp_stage_load(
+            5, pp_rank=0, slot_mapping=np.arange(2, dtype=np.int64),
+            mamba_slot_mapping=np.array([1], dtype=np.int64))
+        self.assertEqual(submitted, [])
+        self.assertTrue(parent.mamba_prefetch_hold)
+        full_id = next(op.op_id for op in ops if op.pool_id == PoolId.FULL_KV)
+        parent.op_callback_dict[full_id](types.SimpleNamespace(failed=False, block_results=None))
+        self.assertEqual(len(submitted), 1)
+        pools = [op.pool_id for op in submitted[0]._op_map.values()]
+        self.assertEqual(pools, [PoolId.FULL_KV])
+        self.assertTrue(all(op.transfer_type == TransferType.H2D for op in submitted[0]._op_map.values()))
+        state_id = next(op.op_id for op in ops if op.pool_id == PoolId.MAMBA)
+        parent.op_callback_dict[state_id](types.SimpleNamespace(failed=False, block_results=None))
+        self.assertEqual(len(submitted), 2)
+        state_pools = [op.pool_id for op in submitted[1]._op_map.values()]
+        self.assertEqual(state_pools, [PoolId.MAMBA])
+        self.assertNotEqual(engine.tasks[5].status, TaskStatus.COMPLETED)
+
+    def test_pp_prefetch_timeout_retreats_without_h2d(self):
+        TaskStatus = ENV["TaskStatus"]
+        logs = []
+        logger = ENV["flexkv_logger"]
+        previous = logger.info
+
+        def _info(message, *args, **kwargs):
+            del kwargs
+            logs.append(message % args if args else message)
+
+        logger.info = _info
+        try:
+            engine, parent, _ops, submitted = self._held_prefetch_engine("timeout", 0.0)
+            engine.launch_pp_stage_load(
+                5, pp_rank=0, slot_mapping=np.arange(2, dtype=np.int64),
+                mamba_slot_mapping=np.array([1], dtype=np.int64))
+        finally:
+            logger.info = previous
+        self.assertEqual(submitted, [])
+        text = "\n".join(logs)
+        self.assertIn("mamba_prefetch_commit", text)
+        self.assertIn("retreat=cpu_checkpoint", text)
+        self.assertIn("reason=deadline", text)
+        children = [task for task_id, task in engine.tasks.items() if task_id != 5]
+        self.assertEqual(len(children), 1)
+        self.assertEqual(children[0].status, TaskStatus.COMPLETED)
+        self.assertFalse(any(
+            op.transfer_type == ENV["TransferType"].H2D
+            for task in engine.tasks.values()
+            if task.graph is not None
+            for op in task.graph._op_map.values()))
+
 
 if __name__ == "__main__":
     unittest.main()
