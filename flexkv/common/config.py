@@ -1491,10 +1491,12 @@ def apply_mamba_transfer_knobs(cfg: MambaPoolConfig) -> None:
         if value is not None:
             setattr(cfg, attr, value)
     cfg.__post_init__()
-    if cfg.batched_layer_kernel and not cfg.layer_contiguous_slots:
+    if cfg.batched_layer_kernel != cfg.layer_contiguous_slots:
         raise ValueError(
-            "mamba.batched_layer_kernel requires mamba.layer_contiguous_slots "
-            "(one kernel per layer needs a contiguous per-layer host span)"
+            "mamba.layer_contiguous_slots and mamba.batched_layer_kernel must "
+            "be set together. The batched kernel needs a contiguous per-layer "
+            "span, and the legacy copy-engine / 16-byte kernel assumes "
+            "group-major layers sit next to each other"
         )
 
 
@@ -1656,12 +1658,11 @@ def configure_mamba_pool(
                 "layer-packed Mamba slot size drifted from snapshot_bytes "
                 f"({packed.rank_bytes * model_config.tp_size} != {snapshot_bytes})"
             )
-        if not packed.stride_uniform and not cfg.batched_layer_kernel:
-            raise ValueError(
-                "Mamba groups do not share a constant per-layer stride under "
-                "layer-contiguous packing; set mamba.batched_layer_kernel so "
-                "each original layer is copied by one explicit-offset kernel"
-            )
+        # Packed bytes are not group-major. Whole-slot copies go through the
+        # fused kernel (required by the knob check above), including groups
+        # whose layer stride is an arithmetic sequence. The legacy path would
+        # either emit a 16-byte load at an 8-byte-aligned layer or let the
+        # copy engine treat the group's layers as one adjacent blob.
     cfg._requested_slots = requested
     cfg._remote_budget_bytes = remote_budget
     cfg.num_cpu_slots, cfg.num_ssd_slots, cfg.num_remote_slots = slots, ssd_slots, remote_slots

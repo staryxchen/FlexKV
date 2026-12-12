@@ -86,6 +86,10 @@ def _worker(fx: MultiGroupFixture, *, with_swa_pool: bool) -> GPUCPUTransferWork
     w._layerwise_pipeline = False
     w._layerwise_completion_timeout_s = 120.0
     w._request_cache = {}
+    w._mamba_layer_contiguous_slots = False
+    w._mamba_batched_layer_kernel = False
+    w._mamba_index_off_copy_stream = False
+    w._mamba_layout = None
 
     num_groups = len(fx.layer_groups)
     w._pools = {
@@ -356,6 +360,10 @@ def _cpu_layerwise_worker():
     w.finished_ops_queue = SimpleNamespace(put=w.results.append)
     w.stats = []
     w._log_transfer_performance = lambda op, size, start, end: w.stats.append(size)
+    w._mamba_layer_contiguous_slots = False
+    w._mamba_batched_layer_kernel = False
+    w._mamba_index_off_copy_stream = False
+    w._mamba_layout = None
 
     def op(op_id=1, *, mamba=True, swa=False):
         result = SimpleNamespace(
@@ -390,7 +398,12 @@ def test_cpu_mamba_registration_accepts_layerwise_but_not_swa():
                   and ast.unparse(n.test) == "mamba_cpu_blocks is not None")
     calls = []
     w._register_host_tensor = lambda tensor, name: calls.append(name)
-    w._init_tp_multi_group = lambda *args, **kwargs: kwargs
+
+    class _PoolDouble(SimpleNamespace):
+        def __getitem__(self, key):
+            return getattr(self, key)
+
+    w._init_tp_multi_group = lambda *args, **kwargs: _PoolDouble(**kwargs)
     namespace = {
         "self": w, "completion": SimpleNamespace(needs_eventfd=True),
         "swa_cpu_blocks": None, "mamba_cpu_blocks": object(),
@@ -404,7 +417,9 @@ def test_cpu_mamba_registration_accepts_layerwise_but_not_swa():
     code = compile(ast.Module(body=[branch], type_ignores=[]), str(source), "exec")
     exec(code, namespace)
     assert calls == ["tp_mamba_cpu_pool"]
-    assert w._pools[fx.pools.MAMBA]["pool_id"] == fx.pools.MAMBA
+    registered = w._pools[fx.pools.MAMBA]
+    assert registered.pool_id == fx.pools.MAMBA
+    assert registered.mamba_fused_only is False
     namespace["swa_cpu_blocks"] = object()
     try:
         exec(code, namespace)

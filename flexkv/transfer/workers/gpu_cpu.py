@@ -413,7 +413,8 @@ class GPUCPUTransferWorker(TransferWorkerBase):
             mamba_cpu_tensor = materialize_worker_tensor(mamba_cpu_blocks)
             self._register_host_tensor(mamba_cpu_tensor, "tp_mamba_cpu_pool")
             self.mamba_cpu_tensor = mamba_cpu_tensor
-            if (self._mamba_layer_contiguous_slots and self._mamba_layout is None):
+            if (getattr(self, "_mamba_layer_contiguous_slots", False)
+                    and self._mamba_layout is None):
                 # Non-PP workers can derive the map from the groups they own.
                 # A PP stage must be handed the global-offset layout by the
                 # engine; compiling stage-local groups here would restart at 0.
@@ -423,17 +424,14 @@ class GPUCPUTransferWorker(TransferWorkerBase):
                     layer_contiguous=True,
                 )
             host_regions = mamba_stage_host_regions
+            # Any packed slot uses the fused kernel, even when the per-group
+            # stride is arithmetic. The legacy kernel's 16-byte path and the
+            # copy engine both assume a group's layers are adjacent.
             fused_only = (
                 self._mamba_layout is not None
-                and not self._mamba_layout.stride_uniform
+                and self._mamba_layout.packing == "layer_contiguous"
             )
-            if self._mamba_layout is not None and self._mamba_layout.stride_uniform:
-                if host_regions is None:
-                    host_regions = self._mamba_layout.host_regions
-            elif fused_only:
-                # Legacy stride regions would describe the old group-major
-                # order.  Keep them out of the copy path; GPU pointers are
-                # still registered from the tensors below.
+            if fused_only:
                 host_regions = None
             mamba_pool = self._init_tp_multi_group(
                 mamba_gpu_blocks_per_group, mamba_gpu_layouts_per_group,
@@ -1513,7 +1511,8 @@ class GPUCPUTransferWorker(TransferWorkerBase):
                 requests.append(req)
                 pool_of.append(pool_id)
 
-        if (self._mamba_batched_layer_kernel and self._mamba_layout is not None
+        if (getattr(self, "_mamba_batched_layer_kernel", False)
+                and getattr(self, "_mamba_layout", None) is not None
                 and any(pool_id is PoolId.MAMBA for pool_id in pool_of)):
             self._annotate_mamba_batch(requests, pool_of)
 

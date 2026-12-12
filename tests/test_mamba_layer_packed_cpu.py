@@ -143,7 +143,7 @@ def test_knob_env_rejects_garbage_and_batched_without_packing(monkeypatch):
 
     _clear_knob_env(monkeypatch)
     cfg = MambaPoolConfig(batched_layer_kernel=True, layer_contiguous_slots=False)
-    with pytest.raises(ValueError, match="batched_layer_kernel requires"):
+    with pytest.raises(ValueError, match="must be set together"):
         apply_mamba_transfer_knobs(cfg)
 
     assert parse_mamba_knob_env("FLEXKV_MAMBA_INDEX_OFF_COPY_STREAM") is None
