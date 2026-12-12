@@ -758,7 +758,9 @@ int CRadixTreeIndex::evict_mamba(torch::Tensor &evicted_full_blocks,
       CRadixNode *survivor =
           cascade_delete_tombstone_leaves(parent, freed_full, nullptr);
       if (mamba_release_unreachable_full_tail_ && survivor != nullptr) {
-        release_mamba_side_tails(survivor, freed_full);
+        // Same as Python _release_mamba_side_tails: keep the survivor, drop
+        // children no surviving checkpoint, pin, or SWA window needs.
+        prune_unreachable_full(survivor, true, freed_full);
       }
     }
   }
