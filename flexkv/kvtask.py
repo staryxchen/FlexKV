@@ -755,7 +755,17 @@ class KVTaskManager:
             coordinator = getattr(self, "_prefetch", None)
             if coordinator is not None and coordinator.on_completion(completed_op):
                 continue
+            # Layerwise forward does not call wait(), so this loop is the only
+            # place a finished DISK2H can open the H2D gate. Match the op id
+            # even when the graph is no longer in graph_to_task.
+            self._release_prefetch_read_by_op(completed_op)
             if completed_op.graph_id not in self.graph_to_task:
+                kind = getattr(completed_op.transfer_type, "value", completed_op.transfer_type)
+                if kind in ("DISK2H", "REMOTE2H"):
+                    flexkv_logger.info(
+                        "[FlexKV-Mamba] mamba_release_key graph=%s op=%s key=unmapped",
+                        completed_op.graph_id, completed_op.op_id,
+                    )
                 continue
             task_id = self.graph_to_task[completed_op.graph_id]
             task = self.tasks[task_id]
@@ -1445,9 +1455,23 @@ class KVTaskManager:
                         results.append(aggregate)
                         self.uncompleted_ops.pop(op_key, None)
                         self.uncompleted_op_results.pop(op_key, None)
+                        kind = getattr(aggregate.transfer_type, "value", aggregate.transfer_type)
+                        if kind in ("DISK2H", "REMOTE2H"):
+                            flexkv_logger.info(
+                                "[FlexKV-Mamba] mamba_read_completion graph=%s op=%s type=%s",
+                                aggregate.graph_id, aggregate.op_id, kind,
+                            )
                     else:
                         self.uncompleted_ops[op_key] = completed_count
                         self.uncompleted_op_results[op_key] = aggregate
+                        kind = getattr(completed_op.transfer_type, "value", completed_op.transfer_type)
+                        if kind in ("DISK2H", "REMOTE2H"):
+                            flexkv_logger.info(
+                                "[FlexKV-Mamba] mamba_read_completion graph=%s op=%s "
+                                "waiting=%s/%s",
+                                completed_op.graph_id, completed_op.op_id,
+                                completed_count, self.required_completed_count,
+                            )
         return results
 
     @staticmethod
@@ -2713,6 +2737,23 @@ class KVTaskEngine(KVTaskManager):
             for op_id, op in parent.graph._op_map.items()
             if op.transfer_type in (TransferType.DISK2H, TransferType.REMOTE2H)
         }
+        registry = getattr(self, "_mamba_read_ops", None)
+        if registry is None:
+            registry = self._mamba_read_ops = {}
+        for op_id in parent._mamba_staging_keys:
+            registry[int(op_id)] = parent.task_id
+
+    def _release_prefetch_read_by_op(self, completed_op) -> None:
+        registry = getattr(self, "_mamba_read_ops", None)
+        if not registry or completed_op.op_id == -1:
+            return
+        task_id = registry.get(completed_op.op_id)
+        if task_id is None and hasattr(completed_op.op_id, "__int__"):
+            task_id = registry.get(int(completed_op.op_id))
+        task = None if task_id is None else self.tasks.get(task_id)
+        if task is None:
+            return
+        self._note_prefetch_read_completion(task, completed_op)
 
     def _note_prefetch_read_completion(self, task, completed_op) -> None:
         """Open the per-layer gate from the read completion itself.
