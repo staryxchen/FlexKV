@@ -805,6 +805,17 @@ class GateAndPPTests(unittest.TestCase):
         self.assertEqual(by_layer[3].counter_id, 2)
         self.assertEqual(by_layer[0].counter_id, 2)
 
+    def test_held_prefetch_keeps_the_completion_reader_awake(self):
+        TaskStatus = ENV["TaskStatus"]
+        engine = ENV["KVTaskEngine"].__new__(ENV["KVTaskEngine"])
+        held = types.SimpleNamespace(status=TaskStatus.UNREADY, mamba_prefetch_hold=True)
+        engine.tasks = {7: held}
+        engine.graph_to_task = {29: 7}
+        engine._terminal_tasks = {}
+        self.assertEqual(engine._next_runtime_wakeup(0.002), 0.002)
+        held.mamba_prefetch_hold = False
+        self.assertIsNone(engine._next_runtime_wakeup(0.002))
+
 
 if __name__ == "__main__":
     unittest.main()

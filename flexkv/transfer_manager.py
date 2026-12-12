@@ -1401,6 +1401,11 @@ class TransferManagerInterProcessHandle(TransferManagerHandleBase):
                                         q=id(completed_queue),
                                     )
                                 result_conn.send(finished_ops)
+                                log_hop(
+                                    "manager_sent", n=len(finished_ops),
+                                    graph=",".join(str(op.graph_id) for op in finished_ops),
+                                    q=id(completed_queue),
+                                )
                         except Exception as e:
                             flexkv_logger.error(f"Error collecting finished ops: {e}")
                         nvtx.end_range(inner_range)

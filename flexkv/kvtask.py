@@ -1595,12 +1595,26 @@ class KVTaskEngine(KVTaskManager):
     def start(self) -> None:
         super().start()
         self._transfer_handles_started = True
+        # Embedded PP (the default, no KV server) only reads the result pipe
+        # inside wait(). A held Mamba GET submits DISK2H and returns, and the
+        # layerwise forward never waits on that task, so those completions
+        # stay in the transfer process. The background runtime is the reader.
+        if getattr(self.cache_config, "enable_mamba_lookup_prefetch_split", False):
+            self._background_runtime_enabled = True
         if hasattr(self, "_prefetch") or getattr(self, "_background_runtime_enabled", False):
             self._start_runtime()
+            if getattr(self.cache_config, "enable_mamba_lookup_prefetch_split", False):
+                from flexkv.common.debug import log_hop
+                log_hop("runtime_start", detail="mamba_prefetch_reads")
 
     def _next_runtime_wakeup(self, poll_s):
-        # Held GET plans have no submitted I/O. Only RUNNING graphs require
-        # completion polling, including async PUT tails after request return.
+        # A held Mamba GET has already submitted its DISK2H reads. Those
+        # completions only move the layer gate if this loop keeps polling.
+        if any(getattr(self.tasks.get(tid), "mamba_prefetch_hold", False)
+               for tid in self.graph_to_task.values()):
+            return poll_s
+        # Only RUNNING graphs require completion polling, including async PUT
+        # tails after request return.
         if any(self.tasks[tid].status == TaskStatus.RUNNING
                for tid in self.graph_to_task.values()):
             return poll_s
