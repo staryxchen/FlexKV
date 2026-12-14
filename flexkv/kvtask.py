@@ -568,6 +568,7 @@ class KVTaskManager:
                         prepared_sequence=None,
                         count_only: bool = False,
                         mamba_aware: bool = False,
+                        pp_stage_restore: bool = False,
                         ) -> None:
         if task_id in self.tasks:
             raise ValueError(f"Task ID {task_id} already exists")
@@ -620,6 +621,14 @@ class KVTaskManager:
             if getattr(self, "transfer_handles", None):
                 for transfer_handle in self.transfer_handles:
                     transfer_handle.submit_batch([graph])
+        if pp_stage_restore and int(getattr(self.model_config, "pp_size", 1)) > 1:
+            # A PP stage restore clones its H2D from this parent graph, so the
+            # parent must not finalize (and shed its graph) before every stage
+            # has launched. Establish the drain barrier at creation time.
+            task = self.tasks[task_id]
+            task._pp_stage_pending = True
+            task._pp_stage_remaining = set(range(int(self.model_config.pp_size)))
+            task._pp_stage_launched = set()
         self._log_task_created(self.tasks[task_id])
 
     def create_put_task(self,
@@ -1302,6 +1311,13 @@ class KVTaskManager:
         task = self.tasks[task_id]
         if task.is_completed():
             return
+        if (getattr(task, "_pp_stage_pending", False)
+                and getattr(task, "_pp_stage_remaining", None)
+                and not task.cancel_requested):
+            # PP stage restores still clone their H2D from this graph.
+            # launch_pp_stage_load finalizes the parent once every stage has
+            # launched; finalizing here would drain the graph too early.
+            return
         if task.cancel_requested:
             self._abort_task_plans(task)
         elif task.callback:
@@ -1935,7 +1951,7 @@ class KVTaskEngine(KVTaskManager):
     @on_runtime(inline=True)
     def get_match_with_prefetch(self, token_ids, handle, token_mask=None, namespace=None,
                                swa_aware=False, dp_client_id=0, task_id=-1, prepared_prefix=None,
-                               count_only=False):
+                               count_only=False, pp_stage_restore=False):
         """Seal speculative reads and pin a real GET; caller retires the source lease."""
         session = self._prefetch.sessions.get(handle)
         snapshot = None
@@ -1953,6 +1969,7 @@ class KVTaskEngine(KVTaskManager):
         task_id, mask = self.get_match(
             token_ids=token_ids, token_mask=token_mask, cpu_only=True, namespace=namespace,
             swa_aware=swa_aware, dp_client_id=dp_client_id, task_id=task_id,
+            pp_stage_restore=pp_stage_restore,
             **({"count_only": True} if count_only else {}),
             **({"prepared_prefix": prepared_prefix} if prepared_prefix is not None else {}),
         )
@@ -1994,7 +2011,8 @@ class KVTaskEngine(KVTaskManager):
                   namespace: Optional[List[str]] = None,
                   swa_aware: bool = False, prepared_prefix=None,
                   count_only: bool = False,
-                  mamba_aware: bool = False) -> Tuple[int, np.ndarray]:
+                  mamba_aware: bool = False,
+                  pp_stage_restore: bool = False) -> Tuple[int, np.ndarray]:
         """Match a prefix and build the load graph; return (task_id, return_mask).
 
         With ``swa_aware=True`` the Full-KV transfer is clamped to the reusable
@@ -2028,6 +2046,7 @@ class KVTaskEngine(KVTaskManager):
                                                            swa_aware=swa_aware,
                                                            prepared_prefix=prepared_prefix,
                                                            count_only=count_only,
+                                                           pp_stage_restore=pp_stage_restore,
                                                            **({"mamba_aware": True} if mamba_aware else {}))
         # trace get match request
         self.tracer.trace_request(
@@ -2052,7 +2071,8 @@ class KVTaskEngine(KVTaskManager):
                   namespace: Optional[List[str]] = None,
                   swa_aware: bool = False, prepared_prefix=None,
                   count_only: bool = False,
-                  mamba_aware: bool = False) -> Tuple[int, np.ndarray]:
+                  mamba_aware: bool = False,
+                  pp_stage_restore: bool = False) -> Tuple[int, np.ndarray]:
         if token_mask is None and not count_only:
             token_mask = np.ones_like(token_ids)
         if task_id == -1:
@@ -2076,6 +2096,7 @@ class KVTaskEngine(KVTaskManager):
                              swa_aware=swa_aware,
                              **({"mamba_aware": True} if mamba_aware else {}),
                              **({"count_only": True} if count_only else {}),
+                             pp_stage_restore=pp_stage_restore,
                              **({"prepared_sequence": prepared_sequence} if prepared_sequence is not None else {}))
         if count_only and task_id not in self.tasks:
             nvtx.pop_range()

@@ -286,6 +286,7 @@ class KVManager:
                   prepared_prefix=None,
                   count_only: bool = False,
                   mamba_aware: bool = False,
+                  pp_stage_restore: bool = False,
                   ) -> Tuple[int, np.ndarray]:
         """Match a prefix and build the load graph; return (task_id, mask).
 
@@ -315,6 +316,7 @@ class KVManager:
                 dp_client_id=self.dp_client_id,
                 namespace=namespace,
                 swa_aware=swa_aware,
+                pp_stage_restore=pp_stage_restore,
                 **({"mamba_aware": True} if mamba_aware else {}),
                 **({"count_only": True} if count_only else {}),
                 **({"prepared_prefix": prepared_prefix} if prepared_prefix is not None else {}),
@@ -322,7 +324,8 @@ class KVManager:
         return task_id, mask
 
     def get_match_with_prefetch(self, token_ids, handle, token_mask=None, namespace=None,
-                               swa_aware=False, prepared_prefix=None, count_only=False):
+                               swa_aware=False, prepared_prefix=None, count_only=False,
+                               pp_stage_restore=False):
         if isinstance(token_ids, torch.Tensor):
             token_ids = token_ids.numpy()
         if isinstance(token_mask, torch.Tensor):
@@ -337,6 +340,7 @@ class KVManager:
         return self.kv_task_engine.get_match_with_prefetch(
             token_ids=token_ids, handle=handle, token_mask=token_mask, namespace=namespace,
             swa_aware=swa_aware, dp_client_id=self.dp_client_id,
+            pp_stage_restore=pp_stage_restore,
             **({"count_only": True} if count_only else {}),
                 **({"prepared_prefix": prepared_prefix} if prepared_prefix is not None else {}),
         )
@@ -346,8 +350,8 @@ class KVManager:
                         token_mask: Optional[Union[torch.Tensor, np.ndarray]] = None,
                         cpu_only: bool = False,
                         namespace: Optional[List[str]] = None,
-                        swa_aware: bool = False, prepared_prefix=None, count_only=False,
-                        mamba_aware: bool = False) -> Future:
+                  swa_aware: bool = False, prepared_prefix=None, count_only=False,
+                  mamba_aware: bool = False, pp_stage_restore: bool = False) -> Future:
         """Reserve an ordinary held GET on the existing state owner.
 
         Inputs must remain immutable until completion. Consume the eventual
@@ -373,6 +377,7 @@ class KVManager:
                 token_ids=token_ids, token_mask=token_mask, cpu_only=cpu_only,
                 namespace=namespace, swa_aware=swa_aware,
                 dp_client_id=self.dp_client_id,
+                pp_stage_restore=pp_stage_restore,
             )
             if mamba_aware:
                 kwargs["mamba_aware"] = True

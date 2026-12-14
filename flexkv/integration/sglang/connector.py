@@ -917,6 +917,18 @@ class FlexKVConnector:
     # Public API — lookup / load
     # ------------------------------------------------------------------
 
+    def _pp_stage_hold_enabled(self) -> bool:
+        """Hold a lookup's GET task open until every PP stage has launched.
+
+        A stage-local restore clones its H2D from the parent GET graph, so a
+        parent that finalizes first (a fast CPU hit drains its reads before the
+        scheduler reaches init_load_back) leaves the stage with nothing to
+        clone. The engine keeps such a task alive when this is set.
+        """
+        if os.getenv("FLEXKV_PP_STAGE_HOLD", "1") == "0":
+            return False
+        return bool(self._uses_pp_stage_mapping())
+
     def lookup_kv(
         self,
         token_ids: Sequence[int],
@@ -975,6 +987,8 @@ class FlexKVConnector:
                             kwargs["count_only"] = True
                         if prefix is not None:
                             kwargs["prepared_prefix"] = prefix
+                        if self._pp_stage_hold_enabled():
+                            kwargs["pp_stage_restore"] = True
                         atomic_get = getattr(self.kv_manager, "get_match_with_prefetch", None)
                         if (getattr(self, "_chunked_prefetch", False)
                                 and active.get("handle") is not None and callable(atomic_get)):
@@ -1022,6 +1036,7 @@ class FlexKVConnector:
                             cpu_only=getattr(self, "_chunked_prefetch", False),
                             swa_aware=self._swa_kv_pool is not None,
                             namespace=namespace,
+                            pp_stage_restore=self._pp_stage_hold_enabled(),
                             **({"mamba_aware": True} if self.has_mamba else {}),
                             **({"count_only": True} if os.getenv("FLEXKV_LOOKUP_COUNT_ONLY", "1") != "0" else {}),
                             **({"prepared_prefix": query_prefix} if query_prefix is not None else {}),
@@ -1234,6 +1249,7 @@ class FlexKVConnector:
                 cpu_only=getattr(self, "_chunked_prefetch", False),
                 swa_aware=self._swa_kv_pool is not None,
                 namespace=list(ns) if ns is not None else None,
+                pp_stage_restore=self._pp_stage_hold_enabled(),
                 **({"mamba_aware": True} if self.has_mamba else {}),
                 **({"count_only": True} if os.getenv("FLEXKV_LOOKUP_COUNT_ONLY", "1") != "0" else {}),
             )
@@ -3871,6 +3887,7 @@ class FlexKVConnector:
                     cpu_only=self._chunked_prefetch,
                     swa_aware=self._swa_kv_pool is not None,
                     namespace=list(lookup.namespace) if lookup.namespace is not None else None,
+                    pp_stage_restore=self._pp_stage_hold_enabled(),
                     **({"mamba_aware": True} if self.has_mamba else {}),
                     **({"count_only": True} if os.getenv("FLEXKV_LOOKUP_COUNT_ONLY", "1") != "0" else {}),
                     **({"prepared_prefix": lookup.prepared_prefix} if lookup.prepared_prefix is not None else {}),
