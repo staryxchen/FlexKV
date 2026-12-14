@@ -1164,6 +1164,19 @@ class FlexKVConnector:
                         self._retire_prefetch_admission(entry["admission"], entry.get("lookup"))
         return fkv_task_id, hit_length
 
+    def _agree_restore_tokens(self, local_tokens: int) -> int:
+        """Min the usable restore length across TP, CP and PP.
+
+        A prefetch that retreats (or finds no CPU checkpoint) leaves this
+        stage with nothing to restore. Every rank runs ``_post_retrieve``, so
+        agreeing here keeps all PP stages on the same length and lets the
+        caller degrade to a recompute instead of diverging.
+        """
+        sync = getattr(self, "_sync_ctx", None)
+        if sync is None or not getattr(sync, "needs_sync", False):
+            return int(local_tokens)
+        return int(sync.all_reduce_min(int(local_tokens), skip_pp=False))
+
     def agree_mamba_restore_prefix(self, local_blocks: int) -> int:
         """Min the committed Mamba prefix across TP and PP.
 
@@ -1476,7 +1489,14 @@ class FlexKVConnector:
         self, rid: str, slot_mapping: torch.Tensor, state_slot: Optional[int] = None
     ) -> Optional[_PendingRetrieve]:
         """Retain destinations before issuing a confirmed, unmerged launch."""
-        self._assert_retrieve_release_safe(rid)
+        try:
+            self._assert_retrieve_release_safe(rid)
+        except Exception as exc:
+            logger.error(
+                "[FlexKV-PP] _post_retrieve abort before collectives: rid=%s pp_rank=%s err=%s",
+                rid, getattr(getattr(self, "rank_info", None), "pp_rank", -1), exc,
+            )
+            raise
         fkv_task_id = self._pending_lookups.get(rid, -1)
         if fkv_task_id < 0:
             return None
@@ -1532,6 +1552,18 @@ class FlexKVConnector:
                 if task is not None:
                     task.mamba_agreed_blocks = int(agreed_blocks)
                 usable = min(entry.slots, int(agreed_blocks) * page)
+                if os.getenv("FLEXKV_RESTORE_AGREE_DEBUG", "0") == "1":
+                    logger.warning(
+                        "[FlexKV-PP] restore-agree enter rid=%s pp_rank=%s local=%s agreed_blocks=%s",
+                        rid, getattr(getattr(self, "rank_info", None), "pp_rank", -1),
+                        usable, agreed_blocks,
+                    )
+                usable = self._agree_restore_tokens(usable)
+                if os.getenv("FLEXKV_RESTORE_AGREE_DEBUG", "0") == "1":
+                    logger.warning(
+                        "[FlexKV-PP] restore-agree leave rid=%s pp_rank=%s usable=%s",
+                        rid, getattr(getattr(self, "rank_info", None), "pp_rank", -1), usable,
+                    )
                 entry.slots = usable
                 mapping = getattr(entry, "slot_mapping", None)
                 if mapping is not None and len(mapping) > usable:
